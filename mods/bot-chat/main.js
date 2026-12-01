@@ -778,7 +778,8 @@ export default class BotChat extends View {
           .on_click((_e, cx) => { this.showModel = !this.showModel; cx.notify(); })
           .child(chip(`${this.modelLabel() || tr("모델", "Model")} ▾`)))
         // The conversation's name (set by the bot with herdr-bot rename, else its first message); it gives way first.
-        .child(div().flex_1().min_w(0).truncate().text_size(12.5).text_color(t.dim).child(this.chatTitle ?? ""))
+        .child(div().id("chat-title").flex_1().min_w(0).truncate().text_size(12.5).text_color(t.dim)
+          .when(Boolean(this.chatTitle), (el) => el.tooltip(this.chatTitle)).child(this.chatTitle ?? ""))
         .child(div().id("sessions").cursor_pointer()
           .on_click((_e, cx) => {
             this.showSessions = !this.showSessions;

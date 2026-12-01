@@ -24,8 +24,14 @@ def put(name, text):
         f.write(text)
 
 
-def prompt():
-    sys.stdin, out = io.StringIO(json.dumps({"cwd": os.path.join(home, "b1"), "session_id": "s1"})), io.StringIO()
+titled = os.path.join(home, "titled.jsonl")
+with open(titled, "w", encoding="utf-8") as f:
+    f.write(json.dumps({"type": "custom-title", "customTitle": "topic"}, separators=(",", ":")) + "\n")
+
+
+def prompt(transcript=titled, text="hi"):
+    event = {"cwd": os.path.join(home, "b1"), "session_id": "s1", "transcript_path": transcript, "prompt": text}
+    sys.stdin, out = io.StringIO(json.dumps(event)), io.StringIO()
     sys.stdout, real = out, sys.stdout
     try:
         mem.hook_prompt(mem.connect())
@@ -47,4 +53,8 @@ assert "## RULES.md" in note and "+rule two" in note and "SOUL.md" not in note, 
 assert prompt() == ""
 put("MEMORY.md", "mem\n- new")
 assert "+- new" in prompt()
+# An unnamed 1:1 conversation is reminded to name itself; rooms, DMs and schedules are not.
+assert "herdr-bot rename b1" in prompt(transcript=os.path.join(home, "missing.jsonl"))
+assert prompt(transcript=None, text='<pasted_content id="1">\n[room: r · 1]\nhi</pasted_content>') == ""
+assert prompt(transcript=None, text="[schedule] daily") == ""
 print("ok hook_prompt")

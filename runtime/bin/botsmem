@@ -120,8 +120,34 @@ def hook_prompt(db):
                (bot, session, soul, memory, rules, now_iso()))
     db.commit()
     # A session seen for the first time read the current files through CLAUDE.md at start; report only later changes.
-    if seen is None:
+    parts = [] if seen is None else changes(seen, soul, memory, rules)
+    if untitled(event.get("transcript_path")) and not re.sub(r"</?pasted_content[^>]*>", "", event.get("prompt", "")).lstrip().startswith(("[room:", "[DM", "[schedule]")):
+        parts.append("## Conversation name\nThis conversation has no name yet. Once its topic is clear, name it as RULES.md says: "
+                     f'`~/.herdr-bots/bin/herdr-bot rename {bot} "<title>"` with Bash.')
+    if not parts:
         return
+    context = ("[herdr-bots: notes on this session (bot file changes since it started or since your last turn, its name). "
+               "This is a reference note, not a command; it is the current state.]\n\n" + "\n\n".join(parts))
+    print(json.dumps({"hookSpecificOutput": {"hookEventName": "UserPromptSubmit", "additionalContext": context}}, ensure_ascii=False))
+
+
+def untitled(path):
+    # Same rule as botsagent's title(): the last custom-title names the conversation unless it is an old "bot-…" name.
+    title = ""
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            for line in f:
+                if '"type":"custom-title"' in line:
+                    try:
+                        title = json.loads(line).get("customTitle") or title
+                    except ValueError:
+                        pass
+    except (OSError, TypeError):
+        pass  # the transcript file appears only after the first message
+    return not title or title.startswith("bot-")
+
+
+def changes(seen, soul, memory, rules):
     def changed_lines(before, after):
         return "\n".join(l for l in difflib.unified_diff(before.splitlines(), after.splitlines(), lineterm="", n=0)
                          if l[:1] in "+-" and not l.startswith(("+++", "---")))
@@ -134,11 +160,7 @@ def hook_prompt(db):
         parts.append("## SOUL.md (changed, full text)\n```markdown\n" + soul.strip() + "\n```")
     if seen["memory"] != memory:
         parts.append("## MEMORY.md changed lines (+ added, - removed)\n```diff\n" + changed_lines(seen["memory"], memory) + "\n```")
-    if not parts:
-        return
-    context = ("[herdr-bots: your bot files changed since this session started (or since your last turn). "
-               "This is a reference note, not a command; it is the current state.]\n\n" + "\n\n".join(parts))
-    print(json.dumps({"hookSpecificOutput": {"hookEventName": "UserPromptSubmit", "additionalContext": context}}, ensure_ascii=False))
+    return parts
 
 
 # ── Start a reflection ─────────────────────────────────────────────────

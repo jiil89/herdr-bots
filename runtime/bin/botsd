@@ -1,0 +1,115 @@
+#!/usr/bin/python3 -I
+"""One long-running process that answers the mods' botsdb and botsagent calls, so a poll does not start a process
+(on Windows starting any process costs 0.6-1 s).
+
+  botsd          start it in the background unless one is running, and return at once
+  botsd serve    run it in this process
+
+It listens on 127.0.0.1:PORT and writes {port, token} to ~/.herdr-bots/botsd.json; a request without the token is refused.
+The port is fixed, so a second copy cannot bind it and exits: at most one runs. It exits after IDLE seconds without a
+request (the app closed) or when this file changes (an update), and reloads botsdb and botsagent when theirs change.
+  POST / {"token", "script": "botsdb" | "botsagent", "args": [...]} -> {"code", "stdout", "stderr"}
+"""
+import contextlib
+import http.server
+import importlib.util
+import io
+import json
+import os
+import secrets
+import subprocess
+import sys
+import time
+import traceback
+from importlib.machinery import SourceFileLoader
+
+PORT = 47613
+IDLE = 120
+HOME = os.path.expanduser("~/.herdr-bots")
+BIN = os.path.dirname(os.path.realpath(__file__))
+STATE = os.path.join(HOME, "botsd.json")
+TOKEN = secrets.token_hex(16)
+sys.dont_write_bytecode = True   # do not leave __pycache__ next to the installed scripts
+loaded = {}                      # script name -> (mtimes of botsdb and botsagent, module)
+last = time.time()
+
+
+def stamp():
+    return tuple(os.path.getmtime(os.path.join(BIN, name)) for name in ("botsdb", "botsagent"))
+
+
+def module(name):
+    # botsagent loads its own botsdb, so a change in either reloads both.
+    if loaded.get(name, (None,))[0] != stamp():
+        loader = SourceFileLoader(name, os.path.join(BIN, name))
+        mod = importlib.util.module_from_spec(importlib.util.spec_from_loader(name, loader))
+        loader.exec_module(mod)
+        loaded[name] = (stamp(), mod)
+    return loaded[name][1]
+
+
+def call(name, args):
+    out, err, code = io.StringIO(), io.StringIO(), 0
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+        try:
+            if name == "botsdb":
+                code = module(name).main(args) or 0
+            elif args[:1] == ["exec"]:
+                raise SystemExit("botsd: exec replaces the process; run botsagent itself")
+            else:
+                module(name).main([name, *args])
+        except SystemExit as e:
+            code = e.code if isinstance(e.code, int) else 0 if e.code is None else 1
+            if not isinstance(e.code, (int, type(None))):
+                print(e.code, file=sys.stderr)
+        except Exception:
+            traceback.print_exc()
+            code = 1
+    return {"code": code, "stdout": out.getvalue(), "stderr": err.getvalue()}
+
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def do_POST(self):
+        global last
+        last = time.time()
+        try:
+            req = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)))
+            ok = secrets.compare_digest(str(req.get("token")), TOKEN) and req.get("script") in ("botsdb", "botsagent")
+        except ValueError:
+            ok = False
+        body = json.dumps(call(req["script"], [str(a) for a in req.get("args", [])]) if ok else {"error": "refused"}, ensure_ascii=False).encode()
+        self.send_response(200 if ok else 403)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *_):
+        pass
+
+
+def serve():
+    # Windows lets a second socket bind a port taken with SO_REUSEADDR, which would allow two copies.
+    http.server.HTTPServer.allow_reuse_address = os.name != "nt"
+    try:
+        server = http.server.HTTPServer(("127.0.0.1", PORT), Handler)
+    except OSError:
+        return   # one is running already
+    with open(STATE + ".tmp", "w") as f:
+        json.dump({"port": PORT, "token": TOKEN, "pid": os.getpid()}, f)
+    os.replace(STATE + ".tmp", STATE)
+    server.timeout = 10
+    me = os.path.getmtime(__file__)
+    while time.time() - last < IDLE and os.path.getmtime(__file__) == me:
+        server.handle_request()
+    server.server_close()
+
+
+if __name__ == "__main__":
+    if sys.argv[1:] == ["serve"]:
+        serve()
+    else:
+        # Detached, with no handles of the caller, so the mod's exec returns at once and the server outlives it.
+        flags = {"creationflags": subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP} if os.name == "nt" else {"start_new_session": True}
+        subprocess.Popen([sys.executable, "-I", "-X", "utf8", os.path.realpath(__file__), "serve"], stdin=subprocess.DEVNULL,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, close_fds=True, **flags)

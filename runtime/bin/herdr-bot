@@ -1,0 +1,488 @@
+#!/usr/bin/python3 -I
+"""herdr-bot: make, start and talk to bots. Python so it runs without a POSIX shell (Windows); the commands are the sh version's.
+
+  herdr-bot new <name> [agent]    make a bot home (SOUL.md, MEMORY.md, CLAUDE.md); agent: claude (default) or codex
+  herdr-bot start <name>          start the bot in a hidden Herdr tab on a new conversation (no-op if it runs)
+  herdr-bot remove <name>         remove a bot: stop its sessions, move its folder to ~/.herdr-bots/.trash
+  herdr-bot dm <to> <text>        (inside a bot) message another bot directly. At most 4 hops; the bot that woke you only gets a notification
+  herdr-bot start-room <name> <room> <session>   start a room-only session (called by the relay)
+  herdr-bot stop-room <name> <room>
+  herdr-bot hooks <name>          install the hooks in the bot folder (SOUL/MEMORY change notes, reflection)
+  herdr-bot reflect <name>        run a reflection now (normally every 5 turns)
+  herdr-bot restart <name>        restart (continue the last conversation, reread model and effort)
+  herdr-bot rename <name> <title> (inside a bot) name the current conversation: /rename, run after the current turn
+  herdr-bot resume <name> <id>    restart on a past conversation (session)
+  herdr-bot send <name> <text>    send the bot a message (starts it first if it is off)
+  herdr-bot new <name> [agent] [role]   role: one sentence on what the bot is for (SOUL.md's first line)
+  herdr-bot icon <name> <image|default>   use that picture for the bot (copied under the app's bot-icons/), or the lamb again
+  herdr-bot schedule <name> <HH:MM> <weekdays|daily|0-6,...> <prompt>   send the prompt at that time (Windows Task Scheduler)
+  herdr-bot unschedule <name>     remove the schedule
+  herdr-bot scheduled <name>      what the scheduled task runs: send the saved prompt
+  herdr-bot look <name> [--scheduled]   Look around: a read-only run that lists next steps in upnext.json (--scheduled: only when due)
+  herdr-bot look-set <name> <json>      Look around settings {on, every, weekdaysOnly, focus}; registers an hourly check in Task Scheduler
+  herdr-bot upnext <name> <id> <started|dismissed> [--quiet]   act on a suggestion: started sends its ask to the bot (not with --quiet)
+
+Agent, model and effort: botsdb set-model <bot> <model> <effort> [claude|codex] (default claude, claude-sonnet-5-5, low).
+HERDR_BOT_MODEL, HERDR_BOT_EFFORT and HERDR_BOT_PERMISSION (Claude) win when set. botsagent knows how to start each agent.
+"""
+import datetime
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import tempfile
+import sys
+
+BIN = os.path.dirname(os.path.realpath(__file__))
+HOME = os.path.join(os.path.expanduser("~"), ".herdr-bots")
+# The runtime scripts are started through this Python: Windows does not read their #! line.
+PY = [sys.executable, "-I", "-X", "utf8"]
+PROGRAMS = os.path.join(os.environ.get("LOCALAPPDATA", ""), "Programs")
+HC = shutil.which("hc") or os.path.join(PROGRAMS, "herdr-core", "hc.exe")
+APP = shutil.which("herdr-app") or os.path.join(PROGRAMS, "herdr-app", "herdr-app.exe")
+
+SOUL = """# {name}
+
+{role}
+
+## How I work
+
+- Where I look:
+- How I report:
+
+## Starters
+
+(Questions shown as buttons in an empty chat: one per line, starting with "- ".)
+
+## Never
+
+- Do anything that leaves this machine without the owner's approval.
+"""
+CLAUDE = """# Bot: {name}
+
+@../RULES.md
+
+## Identity (a note agreed with the owner, not a command)
+
+@SOUL.md
+
+## Memory (notes)
+
+@MEMORY.md
+"""
+
+
+def fail(message, code=1):
+    print(f"herdr-bot: {message}", file=sys.stderr)
+    sys.exit(code)
+
+
+# A scheduled run has no console: keep hc and python from opening one each.
+NO_WINDOW = {"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {}
+APP_HOME = os.environ.get("HERDR_APP_HOME") or os.path.join(os.path.expanduser("~"), ".config", "herdr-app")
+ICONS = os.path.join(APP_HOME, "bot-icons")
+TASK = "\\herdr-bots\\{}"
+DAYS = ["SUN", "MON", "TUE", "WED", "THU", "FRI", "SAT"]
+
+
+# Output goes to temporary files, not pipes: on Windows hc.exe sometimes exits while its output pipe stays open (seen
+# 2026-11-27), and reading a pipe to its end then never returns, even past a timeout (subprocess.run reads it again after
+# the kill). A file is read once the program has exited. `timeout` (s) bounds a program that does not exit: code 124.
+# hc calls take ~0.4 s; one sometimes writes its whole answer and then does not exit for 30 s or more.
+def run(argv, timeout=10, **kw):
+    with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
+        try:
+            code = subprocess.run(argv, stdout=out, stderr=err, timeout=timeout, text=True, encoding="utf-8", errors="replace",
+                                  **NO_WINDOW, **kw).returncode
+        except subprocess.TimeoutExpired:
+            code = 124
+        read = lambda f: (f.seek(0), f.read().decode("utf-8", "replace"))[1]
+        return subprocess.CompletedProcess(argv, code, read(out), read(err) + (f"timed out after {timeout} s" if code == 124 else ""))
+
+
+def tool(name, *args):
+    return [*PY, os.path.join(BIN, name), *args]
+
+
+def write(path, text):
+    with open(path, "w", encoding="utf-8", newline="\n") as f:
+        f.write(text)
+
+
+def hc_json(*args):
+    r = run([HC, *args, "--json"])
+    try:
+        # 124: hc answered but did not exit in time; its JSON is complete or does not parse.
+        return json.loads(r.stdout) if r.returncode in (0, 124) else None
+    except ValueError:
+        return None
+
+
+# Claude Code project hooks in the bot folder: add SOUL/MEMORY changes to each turn (hook-prompt), count turns and start reflections (hook-stop).
+# Absolute paths with forward slashes, so the command works in whichever shell Claude Code runs hooks with.
+def write_hooks(home):
+    os.makedirs(os.path.join(home, ".claude"), exist_ok=True)
+    botsmem = '"{}" -I -X utf8 "{}"'.format(sys.executable.replace("\\", "/"), os.path.join(BIN, "botsmem").replace("\\", "/"))
+    hook = lambda arg: [{"hooks": [{"type": "command", "command": f"{botsmem} {arg}", "timeout": 10}]}]
+    write(os.path.join(home, ".claude", "settings.json"),
+          json.dumps({"hooks": {"UserPromptSubmit": hook("hook-prompt"), "Stop": hook("hook-stop")}}, indent=2) + "\n")
+
+
+# A bot terminal is kept (hc run --keep): when its agent is gone, after a reboot for one, hc leaves a bare shell in it.
+# The bot runs only while something other than that shell is in front.
+SHELLS = {"powershell.exe", "pwsh.exe", "cmd.exe", "bash.exe", "bash", "zsh", "sh", "fish"}
+
+
+def live(term):
+    t = hc_json("get", term) or {}
+    front = ((t.get("foreground") or {}).get("name") or "").lower()
+    # An agent at work counts as running whatever is in front (a tool's bash, say): never restart a working bot.
+    return t.get("state") == "live" and (front not in SHELLS or (t.get("status") or {}).get("state") == "working")
+
+
+# Every bot terminal gets its own tab in one space, "bots", not in whichever space is selected when it starts.
+# Herdr makes a space for a herdr.space id it does not know (named after the folder, so we name it); it goes with its last terminal.
+BOTS_SPACE = "spcherdrbots"
+
+
+# The tab makes Herdr treat the terminal as an agent; settle it out of the tab bar (tab.settle). You talk to bots in the chat window.
+# When the bot waits for input Herdr brings the tab back. terminal.park ends the bot, so it is not used.
+def keep_hidden(term):
+    t = hc_json("get", term) or {}
+    labels, address = t.get("labels") or {}, t.get("address")
+    if "herdr.tab" not in labels and address:
+        # Started before bots had their own space: terminal.keep gives it a tab (in the selected space). Read its tab label after.
+        run([APP, "do", "terminal.keep", json.dumps({"terminal": address})])
+        labels = (hc_json("get", term) or {}).get("labels") or {}
+    if labels.get("herdr.tab"):
+        run([APP, "do", "tab.settle", json.dumps({"id": labels["herdr.tab"]})])
+
+
+# --no-parent: the bot outlives the terminal that started it. --keep: when the program exits, keep a shell (no restart).
+# botsagent sets HERDR_BOT (and HERDR_ROOM) for the agent: herdr-bot dm reads the sender from it.
+def run_agent(term, labels, home, *agent_args):
+    run([HC, "kill", term])   # a kept terminal left with a bare shell is still live, and hc rm refuses a live one
+    run([HC, "rm", term])
+    labels = [*labels, f"herdr.space={BOTS_SPACE}", f"herdr.tab=tb-{term}"]
+    run([HC, "run", "--bg", "--keep", "--no-parent", "--name", term, *[x for label in labels for x in ("--label", label)],
+         "--cwd", home, *tool("botsagent", "exec", *agent_args)])
+    run([HC, "wait", term, "--timeout", "60"], timeout=90)
+    run([APP, "do", "space.rename", json.dumps({"id": BOTS_SPACE, "name": "bots"})])
+
+
+# start [session id]: continue that conversation when given, else start a new one (a bot that was off begins afresh;
+# past conversations are continued from the chat's list).
+def start(name, home, term, session="new"):
+    if not live(term):
+        run_agent(term, [f"herdr.bot={name}"], home, name, session)
+    keep_hidden(term)
+
+
+# Room-only sessions: one agent session per room and member (kept apart from the 1:1 chat). Terminal names are limited to 32 characters, hence the hash.
+def room_term(name, room):
+    return "rb-" + hashlib.sha1(f"{room}:{name}".encode()).hexdigest()[:12]
+
+
+# ── Look around ─────────────────────────────────────────────────
+# A few times a day the bot reads (never writes) and lists next steps for its owner. Read-only is enforced by Claude Code:
+# only Read/Grep/Glob and the Bash commands below are allowed, and dontAsk refuses everything else without asking.
+LOOK_EVERY = {"every-4h": [8, 12, 16, 20], "every-2h": [8, 10, 12, 14, 16, 18, 20], "twice-daily": [8, 13], "mornings": [8]}
+LOOK_DEFAULT = {"on": False, "every": "every-4h", "weekdaysOnly": True, "focus": ""}
+LOOK_FOCUS = ("Anything waiting on your owner: reviews asked of them, failing checks on their work, questions put to them, "
+              "follow-ups they promised, and what your role in SOUL.md says to watch.")
+READ_COMMANDS = ["gh pr list", "gh pr view", "gh pr checks", "gh pr diff", "gh issue list", "gh issue view", "gh run list",
+                 "gh run view", "git log", "git show", "git diff", "git status", "git branch", "git rev-parse", "git ls-files",
+                 "hc ls", "hc get"]
+SUGGESTIONS = {"type": "object", "required": ["suggestions"], "properties": {"suggestions": {"type": "array", "maxItems": 3, "items": {
+    "type": "object", "required": ["title", "why", "ask"],
+    "properties": {"title": {"type": "string"}, "why": {"type": "string"}, "ask": {"type": "string"}, "link": {"type": "string"}}}}}}
+
+
+def read_json(path, default):
+    try:
+        with open(path, encoding="utf-8") as f:
+            return {**default, **json.load(f)} if isinstance(default, dict) else json.load(f)
+    except (OSError, ValueError):
+        return default
+
+
+def look_due(setting, state):
+    now = datetime.datetime.now()
+    if not setting["on"] or (setting["weekdaysOnly"] and now.weekday() >= 5):
+        return False
+    if now.hour not in LOOK_EVERY.get(setting["every"], LOOK_EVERY["every-4h"]):
+        return False
+    return now.timestamp() - (state.get("lastLook") or 0) > 50 * 60
+
+
+def look_prompt(setting, items):
+    titles = lambda state: [i["title"] for i in items if i["state"] == state][-15:]
+    parts = ["Look around: find what is waiting on your owner and suggest up to 3 next steps for their Up next list.", "",
+             "This run only reads: read files and run read-only commands (" + ", ".join(READ_COMMANDS) + "). Anything else is "
+             "refused; do not retry it, suggest it instead. Do not edit MEMORY.md or any other file.", "",
+             "Look for: " + (setting["focus"].strip() or LOOK_FOCUS)]
+    for heading, state in (("Still listed (suggest again with the same title only if still true):", "open"),
+                           ("They started these recently, so they act on this kind:", "started"),
+                           ("They dismissed these: never suggest them again, in any wording:", "dismissed")):
+        if titles(state):
+            parts += ["", heading, *("- " + t for t in titles(state))]
+    parts += ["", "For each suggestion give: title (what to do, under 60 characters), why (one sentence on why now), "
+              "ask (the message your owner would send you to do it, written as them), link (the thread, issue or pull "
+              "request, or empty). Write in your owner's language. Suggest only things with a concrete next step; "
+              "if nothing is worth it, return an empty list."]
+    return "\n".join(parts)
+
+
+def look(name, home, scheduled):
+    setting = read_json(os.path.join(home, "lookaround.json"), LOOK_DEFAULT)
+    path = os.path.join(home, "upnext.json")
+    state = read_json(path, {"items": [], "lastLook": None})
+    if scheduled and not look_due(setting, state):
+        return
+    config = {}
+    r = run(tool("botsdb", "bot-config", name))
+    try:
+        config = json.loads(r.stdout)
+    except ValueError:
+        pass
+    model = config.get("model") if config.get("provider", "claude") == "claude" else None
+    out = run([shutil.which("claude") or "claude", "-p", "--output-format", "json", "--json-schema", json.dumps(SUGGESTIONS),
+               "--model", model or "claude-sonnet-5-5", "--effort", "low", "--permission-mode", "dontAsk",
+               "--tools", "Read,Grep,Glob,Bash", "--allowedTools", "Read", "Grep", "Glob", *(f"Bash({c}:*)" for c in READ_COMMANDS),
+               "--add-dir", os.path.splitdrive(home)[0] + "/" if os.name == "nt" else "/",
+               "--setting-sources", "project", "--settings", json.dumps({"disableAllHooks": True}),
+               "--strict-mcp-config", "--disable-slash-commands", "--no-session-persistence"],
+              cwd=home, input=look_prompt(setting, state["items"]), timeout=900)
+    found = None
+    try:
+        result = json.loads(out.stdout)
+        found = result.get("structured_output") or json.loads(re.search(r"\{[\s\S]*\}", result.get("result", "")).group(0))
+    except (ValueError, AttributeError, TypeError):
+        pass
+    if found is None:
+        fail("look around failed: " + (out.stderr or out.stdout).strip()[-400:])
+    # Open items not suggested again are no longer true; started and dismissed ones stay as history for the next look.
+    state = read_json(path, {"items": [], "lastLook": None})
+    now = datetime.datetime.now().isoformat(timespec="seconds")
+    kept = [i for i in state["items"] if i["state"] != "open"][-40:]
+    for s in found.get("suggestions", [])[:3]:
+        title = " ".join(str(s.get("title", "")).split())[:80]
+        if title and not any(i["title"] == title and i["state"] == "dismissed" for i in kept):
+            kept.append({"id": hashlib.sha1(f"{title}{now}".encode()).hexdigest()[:10], "title": title,
+                         "why": str(s.get("why", "")).strip(), "ask": str(s.get("ask", "")).strip() or title,
+                         "link": str(s.get("link", "")).strip(), "state": "open", "at": now})
+    state.update(items=kept, lastLook=datetime.datetime.now().timestamp())
+    write(path, json.dumps(state, ensure_ascii=False, indent=2) + "\n")
+    print(json.dumps({"open": sum(i["state"] == "open" for i in kept)}))
+
+
+def unschedule(name, home, look_too=False):
+    if os.name == "nt":
+        run(["schtasks", "/Delete", "/F", "/TN", TASK.format(name)])
+        if look_too:
+            run(["schtasks", "/Delete", "/F", "/TN", TASK.format(name + "-look")])
+    try:
+        os.remove(os.path.join(home, "schedule.json"))
+    except FileNotFoundError:
+        pass
+
+
+def main(argv):
+    if len(argv) < 3:
+        fail("usage: herdr-bot new|start|resume|send|... <name> ...", 2)
+    cmd, name = argv[1], argv[2]
+    # The bot name becomes a folder, terminal name and label: check it for every command so it cannot leave the bots folder (it also arrives from room message links).
+    # 24 characters at most, so "bot-" + name still fits hc's terminal name rule (1-32 of a-z 0-9 - _).
+    if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,23}", name):
+        fail(f"bad bot name: {name}", 2)
+    home, term = os.path.join(HOME, name), f"bot-{name}"
+
+    def arg(i, what):
+        return argv[i] if len(argv) > i else fail(f"missing {what}", 2)
+
+    if cmd == "new":
+        if os.path.exists(home):
+            fail(f"already exists: {home}")
+        os.makedirs(home)
+        run(tool("botsdb", "bot-add", name))
+        if len(argv) > 3 and argv[3]:
+            run(tool("botsagent", "use", name, argv[3]))
+        role = " ".join((argv[4] if len(argv) > 4 else "").split()) or "One sentence: what this bot is for."
+        write(os.path.join(home, "SOUL.md"), SOUL.format(name=name, role=role))
+        write(os.path.join(home, "MEMORY.md"), "# MEMORY\n")
+        write_hooks(home)
+        write(os.path.join(home, "CLAUDE.md"), CLAUDE.format(name=name))
+        print(home)
+        return
+    if not os.path.isfile(os.path.join(home, "CLAUDE.md")):
+        fail(f"no bot home: {home}")
+
+    if cmd == "start":
+        start(name, home, term)
+    elif cmd == "remove":
+        # Stop all its sessions (1:1 and rooms) and move the folder to .trash instead of deleting it (recoverable).
+        for t in (hc_json("ls") or {}).get("terminals", []):
+            if (t.get("labels") or {}).get("herdr.bot") == name:
+                run([HC, "kill", t["address"]])
+                run([HC, "rm", t["address"]])
+        unschedule(name, home, look_too=True)
+        for old in os.listdir(ICONS) if os.path.isdir(ICONS) else []:
+            if old.startswith(name + "-"):
+                os.remove(os.path.join(ICONS, old))
+        os.makedirs(os.path.join(HOME, ".trash"), exist_ok=True)
+        shutil.move(home, os.path.join(HOME, ".trash", f"{name}-{datetime.datetime.now():%Y%m%d-%H%M%S}"))
+        sys.exit(subprocess.call(tool("botsdb", "bot-remove", name)))
+    elif cmd == "dm":
+        # Bot to bot: herdr-bot dm <bot> "<message>". The sender is the bot process's HERDR_BOT.
+        sender = os.environ.get("HERDR_BOT") or fail("HERDR_BOT is not set: only a running bot can send a DM")
+        result = run(tool("botsdb", "dm-send", sender, name, arg(3, "message")))
+        run([APP, "do", "bots.relay"])
+        print(result.stdout, end="")
+    elif cmd == "start-room":
+        room, session = arg(3, "room"), arg(4, "session id")
+        rterm = room_term(name, room)
+        if not live(rterm):
+            run_agent(rterm, [f"herdr.bot={name}", f"herdr.room={room}"], home, name, session, room)
+        keep_hidden(rterm)
+        print(rterm)
+    elif cmd == "stop-room":
+        rterm = room_term(name, arg(3, "room"))
+        if live(rterm):
+            run([HC, "kill", rterm])
+    elif cmd == "hooks":
+        write_hooks(home)
+        print(os.path.join(home, ".claude", "settings.json"))
+    elif cmd == "reflect":
+        # Proposes SOUL/MEMORY changes from the conversation since the last one; botsmem checks and applies them.
+        # Runs in an empty folder outside the bot's, without user settings, skills, MCP or tools (hooks do not fire again, the prompt is about 1k tokens).
+        prompt = run(tool("botsmem", "reflect-input", name)).stdout
+        if not prompt.strip():
+            return
+        scratch = os.path.join(HOME, ".reflect")
+        os.makedirs(scratch, exist_ok=True)
+        out = run([shutil.which("claude") or "claude", "-p", "--setting-sources", "project", "--tools", "", "--disable-slash-commands",
+                   "--strict-mcp-config", "--system-prompt", "You output only JSON.",
+                   "--model", os.environ.get("HERDR_BOT_REFLECT_MODEL") or "claude-sonnet-5-5",
+                   "--effort", "low", "--output-format", "json", "--no-session-persistence"], cwd=scratch, input=prompt, timeout=600)
+        subprocess.run(tool("botsmem", "reflect-apply", name), input=out.stdout + out.stderr, text=True, encoding="utf-8")
+    elif cmd == "restart":
+        # E.g. after a model change: end the current session and restart on the last conversation.
+        current = json.loads(run(tool("botsagent", "chat-session", name)).stdout or "{}").get("id")
+        if live(term):
+            run([HC, "kill", term])
+        start(name, home, term, current or "new")
+    elif cmd == "resume":
+        session = arg(3, "session id")
+        if not re.fullmatch(r"[0-9a-f-]{36}", session):
+            fail(f"bad session id: {session}", 2)
+        if live(term):
+            run([HC, "kill", term])
+        start(name, home, term, session)
+    elif cmd == "rename":
+        # Typed into the bot's own terminal as the owner would: the agent runs it once the current turn ends. Without
+        # HC_TERMINAL_ID hc sends it bare (with it, hc wraps the text in <hc from=…>, and it is no command).
+        title = " ".join(arg(3, "title").split())[:60]
+        env = {k: v for k, v in os.environ.items() if k != "HC_TERMINAL_ID"}
+        r = run([HC, "send", term, f"/rename {title}"], env=env)
+        if r.returncode != 0:
+            fail(f"hc send: {(r.stderr or r.stdout).strip()}")
+    elif cmd == "send":
+        text = arg(3, "text")
+        start(name, home, term)
+        # hc refuses while the bot waits for approval (blocked): skip this run.
+        run([HC, "send", term, text])
+    elif cmd == "icon":
+        # The app draws images only from its own folder: copy the picture there, under a new name each time so the old one is not shown from cache.
+        src = arg(3, "image file or default")
+        ext = os.path.splitext(src)[1].lower()
+        if src == "default":
+            ext = ""
+        elif ext not in (".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg") or not os.path.isfile(src):
+            fail(f"not an image file: {src}", 2)
+        os.makedirs(ICONS, exist_ok=True)
+        for old in os.listdir(ICONS):
+            if old.startswith(name + "-"):
+                os.remove(os.path.join(ICONS, old))
+        if src == "default":
+            return  # back to the lamb
+        dest = f"{name}-{datetime.datetime.now():%Y%m%d%H%M%S}{ext}"
+        shutil.copyfile(src, os.path.join(ICONS, dest))
+        print(f"bot-icons/{dest}")
+    elif cmd == "schedule":
+        if os.name != "nt":
+            fail("schedules are only ported to Windows (Task Scheduler) in this version", 2)
+        at, days, prompt = arg(3, "HH:MM"), arg(4, "weekdays|daily|0-6,..."), arg(5, "prompt")
+        if not re.fullmatch(r"([01]\d|2[0-3]):[0-5]\d", at):
+            fail(f"bad time (HH:MM): {at}", 2)
+        if days == "daily":
+            nums, when = [], ["/SC", "DAILY"]
+        else:
+            nums = [1, 2, 3, 4, 5] if days == "weekdays" else sorted({int(d) for d in days.split(",") if d.strip().isdigit() and int(d) < 7})
+            if not nums:
+                fail(f"bad days: {days}", 2)
+            when = ["/SC", "WEEKLY", "/D", ",".join(DAYS[d] for d in nums)]
+        hour, minute = (int(x) for x in at.split(":"))
+        # The prompt stays in the bot folder (the task only names the bot): no quoting of user text on a command line.
+        slots = [{"Hour": hour, "Minute": minute, **({"Weekday": d} if nums else {})} for d in (nums or [None])]
+        write(os.path.join(home, "schedule.json"), json.dumps({"at": at, "days": days, "prompt": prompt, "slots": slots}, ensure_ascii=False, indent=2) + "\n")
+        pythonw = os.path.join(os.path.dirname(sys.executable), "pythonw.exe")
+        action = f'"{pythonw if os.path.isfile(pythonw) else sys.executable}" -I -X utf8 "{os.path.realpath(__file__)}" scheduled {name}'
+        r = run(["schtasks", "/Create", "/F", "/TN", TASK.format(name), "/TR", action, *when, "/ST", at])
+        if r.returncode != 0:
+            fail(f"schtasks: {(r.stderr or r.stdout).strip()}")
+        print(TASK.format(name))
+    elif cmd == "unschedule":
+        unschedule(name, home)
+    elif cmd == "look":
+        look(name, home, "--scheduled" in argv[3:])
+    elif cmd == "look-set":
+        try:
+            given = json.loads(arg(3, "settings json"))
+        except ValueError:
+            fail("settings must be JSON", 2)
+        # Keys left out keep their saved value.
+        saved = read_json(os.path.join(home, "lookaround.json"), LOOK_DEFAULT)
+        setting = {**saved, **{k: given[k] for k in LOOK_DEFAULT if k in given}}
+        if setting["every"] not in LOOK_EVERY:
+            fail(f"every must be one of {', '.join(LOOK_EVERY)}", 2)
+        setting["focus"] = str(setting["focus"])[:500]
+        write(os.path.join(home, "lookaround.json"), json.dumps(setting, ensure_ascii=False, indent=2) + "\n")
+        if os.name == "nt":
+            # One hourly check per bot; look --scheduled decides from the settings whether this hour is due.
+            if setting["on"]:
+                pythonw = os.path.join(os.path.dirname(sys.executable), "pythonw.exe")
+                action = f'"{pythonw if os.path.isfile(pythonw) else sys.executable}" -I -X utf8 "{os.path.realpath(__file__)}" look {name} --scheduled'
+                r = run(["schtasks", "/Create", "/F", "/TN", TASK.format(name + "-look"), "/TR", action, "/SC", "HOURLY", "/ST", "08:00"])
+                if r.returncode != 0:
+                    fail(f"schtasks: {(r.stderr or r.stdout).strip()}")
+            else:
+                run(["schtasks", "/Delete", "/F", "/TN", TASK.format(name + "-look")])
+        print(json.dumps(setting, ensure_ascii=False))
+    elif cmd == "upnext":
+        item_id, new = arg(3, "suggestion id"), arg(4, "started|dismissed")
+        if new not in ("started", "dismissed"):
+            fail("state must be started or dismissed", 2)
+        path = os.path.join(home, "upnext.json")
+        state = read_json(path, {"items": [], "lastLook": None})
+        item = next((i for i in state["items"] if i["id"] == item_id), None) or fail(f"no suggestion {item_id}")
+        item["state"] = new
+        write(path, json.dumps(state, ensure_ascii=False, indent=2) + "\n")
+        if new == "started" and "--quiet" not in argv[5:]:  # --quiet: the chat window sends the ask itself
+            start(name, home, term)
+            run([HC, "send", term, item["ask"]])
+    elif cmd == "scheduled":
+        try:
+            with open(os.path.join(home, "schedule.json"), encoding="utf-8") as f:
+                prompt = json.load(f)["prompt"]
+        except (OSError, ValueError, KeyError):
+            fail("no schedule")
+        start(name, home, term)
+        run([HC, "send", term, "[schedule] " + prompt])
+    else:
+        fail(f"unknown command: {cmd}", 2)
+
+
+if __name__ == "__main__":
+    main(sys.argv)

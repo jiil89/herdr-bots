@@ -373,11 +373,12 @@ class Claude(Provider):
             # A / command run in the session is recorded as "<command-name>/x</command-name>…<command-args>…" and what it
             # printed as "<local-command-stdout>…" in the next record (user records, or system ones of subtype
             # local_command): the owner's message and, under it, its output. /rename is left out with its output: the bot
-            # names its own conversation that way (herdr-bot rename), and the name shows in the chat's list.
+            # names its own conversation that way (herdr-bot rename), and the name shows in the chat's list. So is /clear,
+            # which the chat's New chat button sends and which opens the new session's transcript.
             local = content if d.get("type") == "user" else d.get("content") if d.get("subtype") == "local_command" else None
             command = re.search(r"<command-name>(/[^<\s]+)</command-name>.*?<command-args>(.*?)</command-args>", local, re.S) if isinstance(local, str) else None
             printed = re.search(r"<local-command-stdout>(.*?)</local-command-stdout>", local, re.S) if isinstance(local, str) else None
-            if command and command.group(1) == "/rename":
+            if command and command.group(1) in ("/rename", "/clear"):
                 renaming = True
             elif printed and renaming:
                 renaming = False

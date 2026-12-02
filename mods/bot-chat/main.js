@@ -121,7 +121,6 @@ function openLink(url) {
 }
 
 // Pictures a reply names by absolute path in inline code show under it, copied into the app folder like mine (copyImages).
-// ponytail: copies keep the file name, so two pictures of one name from different folders show the same copy.
 const replyImages = (text) => [...(text ?? "").matchAll(/(?<!`)`([^`\n]+\.(?:png|jpe?g|gif|webp|bmp))`(?!`)/gi)]
   .map((x) => x[1].trim()).filter((p) => PATH.test(p)).map((p) => p.replace(/^~(?=[\\/])/, home()));
 
@@ -167,6 +166,7 @@ const keysFor = (ask, n) => [...Array(Math.abs(n - ask.cursor)).fill(n > ask.cur
 const withoutImages = (text) => text.replace(IMAGE_PATH, " ").replace(/\s+/g, " ").trim();
 // image() draws only files under the app folder: pictures in a chat live (or are copied) here.
 const imageDir = (bot) => `bot-images/${bot}`;
+const imageKey = (m, path) => `${m.id} ${path}`;
 // The path image() takes for a file under the app folder, else null.
 function appRelative(path) {
   const p = path.replace(/\\/g, "/"), app = appHome().replace(/\\/g, "/").replace(/\/$/, "");
@@ -204,7 +204,7 @@ export default class BotChat extends View {
     this.asking = "";
     this.openTools = new Set();
     this.selGen = new Map();   // message id -> how many selections were copied from it (copySelection)
-    this.imageCopies = new Map();   // image path outside the app folder -> its copy's app-relative path (copyImages)
+    this.imageCopies = new Map();   // message id + image path outside the app folder -> its copy's app-relative path (copyImages)
     this.scroll = ScrollHandle.new();
     // "Scroll to the end" runs once, after one layout, but replies keep laying out for a few frames (Markdown) and push the
     // end down, so the chat opened in the middle. Hold the end, which also follows a reply as it grows, until the owner
@@ -451,16 +451,22 @@ export default class BotChat extends View {
 
   // A picture outside the app folder (an older paste, a dropped file) is copied in once to be drawn. fs.writeFile writes
   // no bytes here (2026-11-27), so the system copies it: robocopy and cp take the paths as arguments, never as a command.
+  // Each message has its own copy: image() keeps showing the first picture it drew from a path, so a later picture of the
+  // same name showed the old one (2026-12-02). An existing copy stays, so a reply keeps the picture it was sent with.
+  // Not for a message without a lasting id (no time, or the chat's cut-off first reply, see load): those share one copy per name.
   async copyImages() {
     let copiedAny = false;
-    for (const path of this.messages.flatMap((m) => m.images ?? [])) {
-      if (appRelative(path) || this.imageCopies.has(path)) continue;
-      this.imageCopies.set(path, null);
-      const p = path.replace(/\\/g, "/"), name = p.split("/").pop(), dir = `${appHome()}/${imageDir(this.bot)}`;
+    const lasting = (m) => m.at && !(m === this.messages[0] && m.role === "assistant");
+    for (const [m, path, i] of this.messages.flatMap((m) => (m.images ?? []).map((path, i) => [m, path, i]))) {
+      const key = imageKey(m, path), own = lasting(m);
+      if (appRelative(path) || this.imageCopies.has(key)) continue;
+      this.imageCopies.set(key, null);
+      const sub = imageDir(this.bot) + (own ? `/${m.id.replace(/[^\w-]/g, "_")}-${i}` : "");
+      const p = path.replace(/\\/g, "/"), name = p.split("/").pop(), dir = `${appHome()}/${sub}`;
       const r = await (WIN()
-        ? exec("robocopy", [p.slice(0, -name.length - 1).replace(/\//g, "\\"), dir.replace(/\//g, "\\"), name, "/NJH", "/NJS", "/NP"])
+        ? exec("robocopy", [p.slice(0, -name.length - 1).replace(/\//g, "\\"), dir.replace(/\//g, "\\"), name, ...(own ? ["/XC", "/XN", "/XO"] : []), "/NJH", "/NJS", "/NP"])
         : exec("/bin/mkdir", ["-p", dir]).then(() => exec("/bin/cp", [p, `${dir}/${name}`]))).catch(() => null);
-      if (r && (WIN() ? r.code < 8 : r.code === 0)) { this.imageCopies.set(path, `${imageDir(this.bot)}/${name}`); copiedAny = true; }   // robocopy: below 8 is success
+      if (r && (WIN() ? r.code < 8 : r.code === 0)) { this.imageCopies.set(key, `${sub}/${name}`); copiedAny = true; }   // robocopy: below 8 is success
     }
     return copiedAny;
   }
@@ -678,13 +684,13 @@ export default class BotChat extends View {
     return images.map((path, i) => div().id(`img-${m.id}-${i}`).cursor_pointer().rounded(12).overflow_hidden().border_1().border_color(t.border)
       .when(m.pending, (el) => el.opacity(0.7))
       .on_click(() => {
-        const src = appRelative(path) ?? this.imageCopies.get(path);
+        const src = appRelative(path) ?? this.imageCopies.get(imageKey(m, path));
         if (src) openOverlay({ mod: "bot-image", kind: "dialog", width: 0.9, height: 0.9, props: { src, path } });
         else (WIN() ? exec("explorer.exe", [path.replace(/\//g, "\\")]) : exec("/usr/bin/open", [path])).catch(() => {});
       })
       // Until a picture outside the app folder is copied in (copyImages), its file name stands in.
-      .child((appRelative(path) ?? this.imageCopies.get(path))
-        ? image(appRelative(path) ?? this.imageCopies.get(path)).w(260).h(200)
+      .child((appRelative(path) ?? this.imageCopies.get(imageKey(m, path)))
+        ? image(appRelative(path) ?? this.imageCopies.get(imageKey(m, path))).w(260).h(200)
         : div().px(12).py(8).text_size(12).text_color(t.muted).child(path.replace(/\\/g, "/").split("/").pop())));
   }
 

@@ -192,7 +192,15 @@ export default class BotChat extends View {
     });
     // While the bot works, light its three dots in turn.
     this.pulse = 0;
-    cx.timer.every(400, (cx) => { if (this.status() === "working") { this.pulse = (this.pulse + 1) % 3; cx.notify(); } });
+    // The turn starts when the bot is seen to go from not working to working (statusRows shows the steps since then).
+    this.workSince = null;
+    this.idleSeen = false;
+    cx.timer.every(400, (cx) => {
+      const working = this.status() === "working";
+      if (working && this.idleSeen) this.workSince = Date.now();
+      this.idleSeen = !working;
+      if (working) { this.pulse = (this.pulse + 1) % 3; cx.notify(); }
+    });
     // While the bot needs you, read its screen for a question picker (one hc read every 1.5 s, only then).
     this.ask = null;
     cx.timer.every(1500, (cx) => {
@@ -700,9 +708,11 @@ export default class BotChat extends View {
     const now = Date.now();
     const lastUser = [...this.messages].reverse().find((m) => m.role === "user" && m.at);
     const workers = terminal ? terminals().filter((x) => x.parent === terminal.address && x.state === "live").length : 0;
-    // The turn in progress: the reply after the last message sent (Poll only waits for a script, so it is no step).
-    const turn = this.messages.at(-1)?.role === "assistant" ? this.messages.at(-1) : null;
-    const calls = (turn?.details ?? []).filter((d) => d.name !== "Poll" && d.at);
+    // The turn in progress: the tool calls since the bot started working, or, in a chat opened mid-turn, since the last message
+    // sent. Not "the reply after the last message": until a message sent reaches the transcript that is the previous turn, and
+    // a message sent while the bot works lands in the middle of the turn. (Poll only waits for a script, so it is no step.)
+    const since = (this.workSince ?? lastUser?.at.getTime() ?? now) - 1000;
+    const calls = this.messages.filter((m) => m.role === "assistant").flatMap((m) => m.details ?? []).filter((d) => d.name !== "Poll" && d.at >= since);
     const steps = stepsOf(calls);
     const count = steps.length ? tr(`${steps.length}단계째`, `step ${steps.length}`) : calls.length ? tr(`도구 ${calls.length}회`, `${calls.length} tool calls`) : "";
     // The agent's own status line (hc) can run ahead of the transcript; shown unless it repeats the current step.

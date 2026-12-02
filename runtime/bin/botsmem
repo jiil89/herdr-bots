@@ -124,11 +124,39 @@ def hook_prompt(db):
     if untitled(event.get("transcript_path")) and not re.sub(r"</?pasted_content[^>]*>", "", event.get("prompt", "")).lstrip().startswith(("[room:", "[DM", "[schedule]")):
         parts.append("## Conversation name\nThis conversation has no name yet. Once its topic is clear, name it as RULES.md says: "
                      f'`~/.herdr-bots/bin/herdr-bot rename {bot} "<title>"` with Bash.')
+    # The chat shows each Code Mode script's description as the step the bot is on (RULES.md); remind a bot that skips it
+    # or writes it in another language than its owner's (Hangul in the prompt, none in a description).
+    descriptions = recent_descriptions(event.get("transcript_path"))
+    hangul = re.compile(r"[\uac00-\ud7a3]")
+    if any(not d for d in descriptions) or (hangul.search(event.get("prompt", "")) and any(not hangul.search(d) for d in descriptions)):
+        parts.append("## Step names\nSome of your recent scripts (REPL calls) had no `description`, or one not in your owner's language. "
+                     "The chat window shows it to your owner as the step you are on: give every script a short one in your "
+                     "owner's language, such as \"상태 표시줄 코드 위치 찾기\".")
     if not parts:
         return
     context = ("[herdr-bots: notes on this session (bot file changes since it started or since your last turn, its name). "
                "This is a reference note, not a command; it is the current state.]\n\n" + "\n\n".join(parts))
     print(json.dumps({"hookSpecificOutput": {"hookEventName": "UserPromptSubmit", "additionalContext": context}}, ensure_ascii=False))
+
+
+def recent_descriptions(path, n=5):
+    """The descriptions of the session's last n Code Mode scripts (REPL calls), "" for one without."""
+    found = {}   # tool_use id -> description; a call can be recorded more than once
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            for line in f:
+                if '"name":"REPL"' not in line:
+                    continue
+                try:
+                    content = (json.loads(line).get("message") or {}).get("content") or []
+                except ValueError:
+                    continue
+                for p in content:
+                    if isinstance(p, dict) and p.get("type") == "tool_use" and p.get("name") == "REPL":
+                        found[p.get("id")] = ((p.get("input") or {}).get("description") or "").strip()
+    except (OSError, TypeError):
+        pass
+    return list(found.values())[-n:]
 
 
 def untitled(path):

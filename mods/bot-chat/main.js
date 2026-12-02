@@ -192,14 +192,13 @@ export default class BotChat extends View {
     });
     // While the bot works, light its three dots in turn.
     this.pulse = 0;
-    // The turn starts when the bot is seen to go from not working to working (statusRows shows the steps since then).
+    // The turn starts when the bot is seen to go from not working to working (statusRows shows the steps since then): kept at
+    // "now" while it is not working, so the first frame of a new turn already leaves the previous turn's steps out.
     this.workSince = null;
-    this.idleSeen = false;
     cx.timer.every(400, (cx) => {
-      const working = this.status() === "working";
-      if (working && this.idleSeen) this.workSince = Date.now();
-      this.idleSeen = !working;
-      if (working) { this.pulse = (this.pulse + 1) % 3; cx.notify(); }
+      if (this.status() !== "working") { this.workSince = Date.now(); return; }
+      this.pulse = (this.pulse + 1) % 3;
+      cx.notify();
     });
     // While the bot needs you, read its screen for a question picker (one hc read every 1.5 s, only then).
     this.ask = null;
@@ -721,7 +720,11 @@ export default class BotChat extends View {
     const head = h_flex().gap(10).items_center().text_size(12.5).text_color(t.muted)
       .child(h_flex().flex_none().gap(3).children([0, 1, 2].map((i) => div().size(6).rounded(3).bg(t.working).opacity(i === this.pulse ? 1 : 0.3))))
       .child(div().min_w(0).truncate().child(parts.filter(Boolean).join(" · ")));
-    if (!calls.length) return [head];
+    // Before its first tool call (reading the request, thinking) the card stays, with that as its only row.
+    if (!calls.length) return [v_flex().w_full().px(12).py(10).gap(5).rounded(12).bg(t.working + "10").border_1().border_color(t.working + "40")
+      .child(head).child(h_flex().gap(8).items_center().text_size(12.5)
+        .child(div().flex_none().w(14).text_color(t.working).child("●"))
+        .child(div().flex_1().min_w(0).truncate().text_color(t.foreground).child(tr("요청을 읽고 생각하는 중", "Reading the request and thinking"))))];
     // A finished item shows how long it took (until the next one started); the current one, how long it has run.
     const row = (item, next, sub) => h_flex().w_full().gap(8).items_center().text_size(sub || !steps.length ? 12 : 12.5).when(sub, (el) => el.pl(22))
       .child(div().flex_none().w(14).text_color(next ? t.done : t.working).child(next ? "✓" : "●"))

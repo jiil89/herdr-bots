@@ -124,14 +124,15 @@ def hook_prompt(db):
     if untitled(event.get("transcript_path")) and not re.sub(r"</?pasted_content[^>]*>", "", event.get("prompt", "")).lstrip().startswith(("[room:", "[DM", "[schedule]")):
         parts.append("## Conversation name\nThis conversation has no name yet. Once its topic is clear, name it as RULES.md says: "
                      f'`~/.herdr-bots/bin/herdr-bot rename {bot} "<title>"` with Bash.')
-    # The chat shows each Code Mode script's description as the step the bot is on (RULES.md); remind a bot that skips it
-    # or writes it in another language than its owner's (Hangul in the prompt, none in a description).
+    # The chat shows each Code Mode script's description as the step the bot is on (RULES.md). Remind a session that has not
+    # shown it does this (no script yet: a new session wrote English ones despite RULES.md), or whose recent scripts skip it or
+    # write it in another language than its owner's (Hangul in the prompt, none in a description).
     descriptions = recent_descriptions(event.get("transcript_path"))
     hangul = re.compile(r"[\uac00-\ud7a3]")
-    if any(not d for d in descriptions) or (hangul.search(event.get("prompt", "")) and any(not hangul.search(d) for d in descriptions)):
-        parts.append("## Step names\nSome of your recent scripts (REPL calls) had no `description`, or one not in your owner's language. "
-                     "The chat window shows it to your owner as the step you are on: give every script a short one in your "
-                     "owner's language, such as \"상태 표시줄 코드 위치 찾기\".")
+    if not descriptions or any(not d for d in descriptions) or (hangul.search(event.get("prompt", "")) and any(not hangul.search(d) for d in descriptions)):
+        parts.append("## Step names\nThe chat window shows each script's (REPL call's) `description` to your owner as the step you "
+                     "are on. Give every script a short one in your owner's language, also in DMs and rooms, such as "
+                     "\"상태 표시줄 코드 위치 찾기\". Some of yours had none or one in another language, or you have run none yet.")
     if not parts:
         return
     context = ("[herdr-bots: notes on this session (bot file changes since it started or since your last turn, its name). "

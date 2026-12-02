@@ -78,6 +78,29 @@ function startersOf(soul) {
   return own.length ? own.slice(0, 4) : [tr("어떤 일을 도와줄 수 있어?", "What can you help me with?"), tr("지금 내가 챙겨야 할 일이 있어?", "Is there anything I should look at now?")];
 }
 
+// A reply split at its fenced code blocks, so each block gets its own Copy button (TextView has no block actions).
+// A fence not closed yet (a reply still being written) runs to the end.
+function splitFences(text) {
+  const parts = [];
+  let prose = [], code = null;
+  const flush = () => { if (prose.join("").trim()) parts.push({ md: prose.join("\n") }); prose = []; };
+  for (const line of text.split("\n")) {
+    if (code) {
+      code.lines.push(line);
+      if (new RegExp(`^ {0,3}${code.fence[0]}{${code.fence.length},}\\s*$`).test(line)) {
+        parts.push({ md: code.lines.join("\n"), code: code.lines.slice(1, -1).join("\n") });
+        code = null;
+      }
+      continue;
+    }
+    const open = /^ {0,3}(`{3,}|~{3,})/.exec(line);
+    if (open) { flush(); code = { fence: open[1], lines: [line] }; } else prose.push(line);
+  }
+  if (code) parts.push({ md: code.lines.join("\n"), code: code.lines.slice(1).join("\n") });
+  flush();
+  return parts;
+}
+
 // botsagent gives messages as {id, role, text, tools: [{name, detail}], at: ms}; the rows want names and details apart.
 function toMessage(m) {
   const calls = m.tools ?? [];
@@ -648,7 +671,17 @@ export default class BotChat extends View {
           h_flex().id(`tool-${m.id}-${i}`).gap(8).text_size(12)
             .child(div().flex_none().text_color(t.muted).child(d.name))
             .child(div().min_w(0).truncate().text_color(t.dim).child(d.detail))))))
-        .when(Boolean(m.text), (el) => el.child(div().text_color(t.foreground).child(TextView.markdown(`m-${m.id}-${this.selGen.get(m.id) ?? 0}`, m.text).selectable(true).on_selection_change((s, cx) => this.copySelection(m, s, cx))))));
+        .when(Boolean(m.text), (el) => el.child(v_flex().gap(8).text_color(t.foreground).children((m.parts ??= splitFences(m.text)).map((p, i) => {
+          const view = TextView.markdown(`m-${m.id}-${i}-${this.selGen.get(m.id) ?? 0}`, p.md).selectable(true).on_selection_change((s, cx) => this.copySelection(m, s, cx));
+          if (p.code === undefined) return div().child(view);
+          // A code block copies its code alone (without the fence) from the button at its top right, as in Claude.
+          const key = `${m.id}-code-${i}`;
+          return div().relative().child(view).child(div().id(`copy-${key}`).absolute().top(10).right(8).px(8).py(2).rounded(6)
+            .bg(t.background).border_1().border_color(t.border).text_size(11.5).cursor_pointer()
+            .text_color(this.copied === key ? t.done : t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground))
+            .on_click((_e, cx) => { cx.write_to_clipboard(p.code); this.copied = key; cx.notify(); cx.timer.after(1500, (cx) => { if (this.copied === key) { this.copied = null; cx.notify(); } }); })
+            .child(this.copied === key ? tr("복사됨", "Copied") : tr("복사", "Copy")));
+        })))));
   }
 
   statusRows(status, t) {

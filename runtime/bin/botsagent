@@ -378,7 +378,16 @@ class Claude(Provider):
             local = content if d.get("type") == "user" else d.get("content") if d.get("subtype") == "local_command" else None
             command = re.search(r"<command-name>(/[^<\s]+)</command-name>.*?<command-args>(.*?)</command-args>", local, re.S) if isinstance(local, str) else None
             printed = re.search(r"<local-command-stdout>(.*?)</local-command-stdout>", local, re.S) if isinstance(local, str) else None
-            if command and command.group(1) in ("/rename", "/clear"):
+            # A message sent while the agent works is kept only as a queued_command attachment (no user record).
+            queued = d.get("attachment") if d.get("type") == "attachment" else None
+            if isinstance(queued, dict) and queued.get("type") == "queued_command" and queued.get("commandMode", "prompt") == "prompt":
+                prompt = queued.get("prompt")
+                pieces = prompt if isinstance(prompt, list) else [prompt]
+                text = "\n".join(p if isinstance(p, str) else p.get("text", "") for p in pieces
+                                  if isinstance(p, str) or (isinstance(p, dict) and p.get("type") == "text"))
+                text = re.sub(r"\[Image #\d+\]\s*|</?pasted_content[^>]*>", "", text)
+                turns.user(user_entry(d.get("uuid"), text.strip(), at))
+            elif command and command.group(1) in ("/rename", "/clear"):
                 renaming = True
             elif printed and renaming:
                 renaming = False

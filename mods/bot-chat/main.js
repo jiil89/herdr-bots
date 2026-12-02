@@ -120,10 +120,16 @@ function openLink(url) {
   return opener(WIN() ? [`/select,${path}`] : ["-R", path]);
 }
 
+// Pictures a reply names by absolute path in inline code show under it, copied into the app folder like mine (copyImages).
+// ponytail: copies keep the file name, so two pictures of one name from different folders show the same copy.
+const replyImages = (text) => [...(text ?? "").matchAll(/(?<!`)`([^`\n]+\.(?:png|jpe?g|gif|webp|bmp))`(?!`)/gi)]
+  .map((x) => x[1].trim()).filter((p) => PATH.test(p)).map((p) => p.replace(/^~(?=[\\/])/, home()));
+
 // botsagent gives messages as {id, role, text, tools: [{name, detail}], at: ms}; the rows want names and details apart.
 function toMessage(m) {
   const calls = m.tools ?? [];
-  return { ...m, at: m.at ? new Date(m.at) : null, tools: calls.map((c) => c.name), details: calls };
+  return { ...m, at: m.at ? new Date(m.at) : null, tools: calls.map((c) => c.name), details: calls,
+    images: m.role === "assistant" ? [...new Set(replyImages(m.text))] : m.images };
 }
 
 // Image paths in a message I sent: the agent keeps the text without them (the files become attachments, `images`).
@@ -662,15 +668,19 @@ export default class BotChat extends View {
       // What a / command printed (the agent shows it in the terminal only).
       .when(Boolean(m.output), (el) => el.child(div().max_w("80%").px(12).py(8).rounded(10).border_1().border_color(t.border).text_size(12.5).text_color(t.muted)
         .child(TextView.markdown(`o-${m.id}`, m.output))))
-      // A picture fits a 260×200 box at its own aspect ratio; a click opens the file.
-      .children(images.map((path, i) => div().id(`img-${m.id}-${i}`).cursor_pointer().rounded(12).overflow_hidden().border_1().border_color(t.border)
-        .when(m.pending, (el) => el.opacity(0.7))
-        .on_click(() => (WIN() ? exec("explorer.exe", [path.replace(/\//g, "\\")]) : exec("/usr/bin/open", [path])).catch(() => {}))
-        // Until a picture outside the app folder is copied in (copyImages), its file name stands in.
-        .child((appRelative(path) ?? this.imageCopies.get(path))
-          ? image(appRelative(path) ?? this.imageCopies.get(path)).w(260).h(200)
-          : div().px(12).py(8).text_size(12).text_color(t.muted).child(path.replace(/\\/g, "/").split("/").pop()))))
+      .children(this.pictures(m, images, t))
       .when(Boolean(meta), (el) => el.child(div().text_size(11).text_color(m.failed ? t.blocked : t.dim).child(meta)));
+  }
+
+  // A picture fits a 260×200 box at its own aspect ratio; a click opens the file.
+  pictures(m, images, t) {
+    return images.map((path, i) => div().id(`img-${m.id}-${i}`).cursor_pointer().rounded(12).overflow_hidden().border_1().border_color(t.border)
+      .when(m.pending, (el) => el.opacity(0.7))
+      .on_click(() => (WIN() ? exec("explorer.exe", [path.replace(/\//g, "\\")]) : exec("/usr/bin/open", [path])).catch(() => {}))
+      // Until a picture outside the app folder is copied in (copyImages), its file name stands in.
+      .child((appRelative(path) ?? this.imageCopies.get(path))
+        ? image(appRelative(path) ?? this.imageCopies.get(path)).w(260).h(200)
+        : div().px(12).py(8).text_size(12).text_color(t.muted).child(path.replace(/\\/g, "/").split("/").pop())));
   }
 
   botRow(m, t) {
@@ -708,7 +718,8 @@ export default class BotChat extends View {
             .text_color(this.copied === key ? t.done : t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground))
             .on_click((_e, cx) => { cx.write_to_clipboard(p.code); this.copied = key; cx.notify(); cx.timer.after(1500, (cx) => { if (this.copied === key) { this.copied = null; cx.notify(); } }); })
             .child(this.copied === key ? tr("복사됨", "Copied") : tr("복사", "Copy")));
-        })))));
+        }))))
+        .when(m.images.length > 0, (el) => el.child(h_flex().flex_wrap().gap(8).children(this.pictures(m, m.images, t)))));
   }
 
   statusRows(status, t) {

@@ -53,6 +53,21 @@ const dayLabel = (date) => {
   return name;
 };
 const elapsed = (ms) => `${Math.floor(ms / 60000)}:${pad(Math.floor((ms % 60000) / 1000))}`;
+const took = (ms) => (ms < 60_000 ? tr(`${Math.max(1, Math.round(ms / 1000))}초`, `${Math.max(1, Math.round(ms / 1000))}s`) : elapsed(ms));
+const TOOL_LABELS = { Bash: ["명령", "Run"], PowerShell: ["명령", "Run"], Read: ["읽기", "Read"], Edit: ["수정", "Edit"], Write: ["쓰기", "Write"],
+  NotebookEdit: ["수정", "Edit"], Grep: ["검색", "Search"], Glob: ["검색", "Search"], WebFetch: ["웹", "Web"], WebSearch: ["웹 검색", "Web search"],
+  Agent: ["에이전트", "Agent"], Task: ["에이전트", "Agent"], Skill: ["스킬", "Skill"] };
+const toolLabel = (name) => (TOOL_LABELS[name] ? tr(...TOOL_LABELS[name]) : name);
+// The steps of the turn in progress. In Code Mode each script is a REPL call named by its description, and the tools it
+// calls are recorded after it, so they go under it. Without scripts there are no steps, only the tool calls.
+function stepsOf(calls) {
+  const steps = [];
+  for (const c of calls) {
+    if (c.name === "REPL") steps.push({ title: c.step || tr("스크립트 실행", "Running a script"), at: c.at, calls: [] });
+    else if (steps.length) steps.at(-1).calls.push(c);
+  }
+  return steps;
+}
 
 // Buttons for an empty chat: the "- " lines under SOUL.md's "## Starters" heading, else two general ones.
 function startersOf(soul) {
@@ -649,12 +664,35 @@ export default class BotChat extends View {
           .text_size(12.5).cursor_pointer().on_click(() => this.toTerminal()).child(tr("터미널에서 답하기", "Answer in terminal")))];
     }
     if (status !== "working") return [];
+    const now = Date.now();
     const lastUser = [...this.messages].reverse().find((m) => m.role === "user" && m.at);
     const workers = terminal ? terminals().filter((x) => x.parent === terminal.address && x.state === "live").length : 0;
-    const parts = [tr("작업 중", "Working"), lastUser ? elapsed(Date.now() - lastUser.at.getTime()) : "", this.doing, workers ? tr(`워커 ${workers}개 실행 중`, `${workers} workers running`) : ""];
-    return [h_flex().gap(10).items_center().text_size(12.5).text_color(t.muted)
+    // The turn in progress: the reply after the last message sent (Poll only waits for a script, so it is no step).
+    const turn = this.messages.at(-1)?.role === "assistant" ? this.messages.at(-1) : null;
+    const calls = (turn?.details ?? []).filter((d) => d.name !== "Poll" && d.at);
+    const steps = stepsOf(calls);
+    const count = steps.length ? tr(`${steps.length}단계째`, `step ${steps.length}`) : calls.length ? tr(`도구 ${calls.length}회`, `${calls.length} tool calls`) : "";
+    // The agent's own status line (hc) can run ahead of the transcript; shown unless it repeats the current step.
+    const doing = this.doing !== steps.at(-1)?.title ? this.doing : "";
+    const parts = [tr("작업 중", "Working"), lastUser ? elapsed(now - lastUser.at.getTime()) : "", count, doing, workers ? tr(`워커 ${workers}개 실행 중`, `${workers} workers running`) : ""];
+    const head = h_flex().gap(10).items_center().text_size(12.5).text_color(t.muted)
       .child(h_flex().flex_none().gap(3).children([0, 1, 2].map((i) => div().size(6).rounded(3).bg(t.working).opacity(i === this.pulse ? 1 : 0.3))))
-      .child(div().min_w(0).truncate().child(parts.filter(Boolean).join(" · ")))];
+      .child(div().min_w(0).truncate().child(parts.filter(Boolean).join(" · ")));
+    if (!calls.length) return [head];
+    // A finished item shows how long it took (until the next one started); the current one, how long it has run.
+    const row = (item, next, sub) => h_flex().w_full().gap(8).items_center().text_size(sub || !steps.length ? 12 : 12.5).when(sub, (el) => el.pl(22))
+      .child(div().flex_none().w(14).text_color(next ? t.done : t.working).child(next ? "✓" : "●"))
+      .when(sub || !steps.length, (el) => el.child(div().flex_none().w(56).truncate().text_color(t.muted).child(toolLabel(item.name))))
+      .child(div().flex_1().min_w(0).truncate().text_color(sub || !steps.length ? (next ? t.dim : t.foreground) : t.foreground).child(item.title ?? item.detail ?? ""))
+      .child(div().flex_none().text_color(t.dim).child(next ? took(next.at - item.at) : elapsed(now - item.at)));
+    const rows = [];
+    if (steps.length) {
+      steps.slice(-3).forEach((s, i, shown) => rows.push(row(s, shown[i + 1], false)));
+      const current = steps.at(-1).calls;
+      current.slice(-3).forEach((c, i, shown) => rows.push(row(c, shown[i + 1], true)));
+    } else calls.slice(-4).forEach((c, i, shown) => rows.push(row(c, shown[i + 1], false)));
+    return [v_flex().w_full().px(12).py(10).gap(5).rounded(12).bg(t.working + "10").border_1().border_color(t.working + "40")
+      .child(head).children(rows)];
   }
 
   sessionList(t) {

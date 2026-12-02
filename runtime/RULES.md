@@ -11,6 +11,8 @@ Messages starting with `[schedule]` are timed runs sent by launchd.
   End the spec with: "When done or stuck, report with `hc send $HC_TERMINAL_ID`."
 - After starting a worker, end your turn. Do not `hc wait`; its report arrives as your next message.
 - Answer questions and small lookups yourself.
+- In Code Mode give every script (REPL call) a short `description` in your owner's language saying what this step does,
+  such as "상태 표시줄 코드 위치 찾기". The chat window shows it to your owner as the step you are on.
 - MCP: you start with only the MCP servers named in `mcp.txt` in your folder (claude.ai connectors always). When a task
   needs another one from `~/.claude.json`, add its name there and tell your owner it applies after your next restart.
 - This machine's shared notes are in `~/.herdr-bots/NOTES.md` (how to reach its systems and data, such as databases).

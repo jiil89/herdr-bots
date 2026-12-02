@@ -398,7 +398,11 @@ class Claude(Provider):
                         turns.assistant(d.get("uuid"), at, text=part.get("text", ""))
                     elif part.get("type") == "tool_use":
                         name = re.sub(r"^mcp__[^_]+(?:_[^_]+)*__", "", part.get("name", ""))
-                        turns.assistant(d.get("uuid"), at, tool={"name": name, "detail": tool_detail(part.get("input"))})
+                        tool = {"name": name, "detail": tool_detail(part.get("input")), "at": at}
+                        # In Code Mode each script is a REPL call, and its description names the step the chat shows.
+                        if name == "REPL" and isinstance(part.get("input"), dict):
+                            tool["step"] = one_line(part["input"].get("description") or "")
+                        turns.assistant(d.get("uuid"), at, tool=tool)
         return turns.messages()
 
     def title(self, path):

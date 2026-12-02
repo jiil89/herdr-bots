@@ -150,6 +150,12 @@ msgs = P["claude"].parse(write([
     {"type": "user", "uuid": "r2", "timestamp": ts, "message": {"content": "<local-command-stdout>Session renamed to: Topic</local-command-stdout>"}},
     {"type": "user", "uuid": "u3", "timestamp": ts, "message": {"content": "hello"}}]))
 assert [(m["text"], m.get("output")) for m in msgs] == [("/model opus", "Set model to `Opus`"), ("/remote-control", "Not available"), ("hello", None)], msgs
+# A ! shell command: the owner's message exactly as sent (the chat matches it to its "sending" bubble); what it printed stays out.
+msgs = P["claude"].parse(write([
+    {"type": "user", "uuid": "b1", "timestamp": ts, "message": {"content": "<bash-input> a && b</bash-input>"}},
+    {"type": "user", "uuid": "b2", "timestamp": ts, "message": {"content": "<bash-stdout>https://login.example/x?a=1&amp;b=2</bash-stdout><bash-stderr></bash-stderr>"}},
+    {"type": "user", "uuid": "b3", "timestamp": ts, "message": {"content": "<bash-input>ls</bash-input>"}}]))
+assert [m["text"] for m in msgs] == ["! a && b", "!ls"], msgs
 
 # Claude Code's own commands, read from its program text: hidden ones are left out, an alias is listed like its command,
 # a computed description gives its usual text, and of two definitions the one with a description wins.

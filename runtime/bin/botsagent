@@ -396,6 +396,10 @@ class Claude(Provider):
                             "at": at, "source": None, "hc": False, "command": True})
             elif printed:
                 turns.command_output(printed.group(1).strip()[:800])
+            # A ! shell command is recorded as "<bash-input>…</bash-input>", its text as typed (not escaped, unlike what it
+            # printed in <bash-stdout>, which stays out of the chat): the owner's message, "!" and that text exactly.
+            elif shell := re.match(r"<bash-input>(.*?)</bash-input>", content, re.S) if d.get("type") == "user" and isinstance(content, str) else None:
+                turns.user({"id": d.get("uuid"), "role": "user", "text": "!" + shell.group(1), "at": at, "source": None, "hc": False, "command": True})
             elif d.get("type") == "user" and isinstance(content, str):
                 turns.user(user_entry(d.get("uuid"), content, at))
             elif any(p.get("type") == "image" for p in parts):

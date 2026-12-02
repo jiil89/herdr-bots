@@ -3,7 +3,7 @@
 
 import { View, div, image, svg } from "gpui-kit";
 import { v_flex, h_flex, TextareaState, Textarea, ScrollHandle, TextView } from "gpui-base";
-import { props, agents, terminals, run, theme, exec, hc, home, checking, shared, closeOverlay, panes, watchFolder, readTextFile, appHome } from "herdr";
+import { props, agents, terminals, run, theme, exec, hc, home, checking, shared, closeOverlay, openOverlay, panes, watchFolder, readTextFile, appHome } from "herdr";
 
 const BIN = (h) => `${h}/.herdr-bots/bin/herdr-bot`;
 const BOTSDB = (h) => `${h}/.herdr-bots/bin/botsdb`;
@@ -672,11 +672,16 @@ export default class BotChat extends View {
       .when(Boolean(meta), (el) => el.child(div().text_size(11).text_color(m.failed ? t.blocked : t.dim).child(meta)));
   }
 
-  // A picture fits a 260×200 box at its own aspect ratio; a click opens the file.
+  // A picture fits a 260×200 box at its own aspect ratio; a click shows it large over the app (bot-image), or, before it
+  // is copied into the app folder, opens the file.
   pictures(m, images, t) {
     return images.map((path, i) => div().id(`img-${m.id}-${i}`).cursor_pointer().rounded(12).overflow_hidden().border_1().border_color(t.border)
       .when(m.pending, (el) => el.opacity(0.7))
-      .on_click(() => (WIN() ? exec("explorer.exe", [path.replace(/\//g, "\\")]) : exec("/usr/bin/open", [path])).catch(() => {}))
+      .on_click(() => {
+        const src = appRelative(path) ?? this.imageCopies.get(path);
+        if (src) openOverlay({ mod: "bot-image", kind: "dialog", width: 0.9, height: 0.9, props: { src, path } });
+        else (WIN() ? exec("explorer.exe", [path.replace(/\//g, "\\")]) : exec("/usr/bin/open", [path])).catch(() => {});
+      })
       // Until a picture outside the app folder is copied in (copyImages), its file name stands in.
       .child((appRelative(path) ?? this.imageCopies.get(path))
         ? image(appRelative(path) ?? this.imageCopies.get(path)).w(260).h(200)

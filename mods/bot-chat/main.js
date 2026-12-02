@@ -101,6 +101,25 @@ function splitFences(text) {
   return parts;
 }
 
+// An absolute path in inline code in a reply becomes a link (file:///…) that openLink opens, so the owner need not go find it.
+const PATH = /^(?:[A-Za-z]:[\\/]|~[\\/]|\/(?:Users|home|tmp|var|opt|private)\/)[^`]*$/;
+const linkPaths = (md) => md.replace(/(?<!`)`([^`\n]+)`(?!`)/g, (all, p) => (PATH.test(p.trim())
+  ? `[\`${p}\`](<file:///${encodeURI(p.trim().replace(/\\/g, "/").replace(/^\//, ""))}>)` : all));
+// Kinds a click opens in their app. A reply can carry text from outside (a web page, a ticket), so anything else (a program,
+// a script) is only shown in its folder, never run; a path without an extension is taken for a folder and opened.
+const VIEWABLE = /\.(png|jpe?g|gif|webp|svg|bmp|pdf|html?|md|txt|log|csv|tsv|json|ya?ml|xml|sql|xlsx?|docx?|pptx?)$/i;
+function openLink(url) {
+  const opener = (args) => (WIN() ? exec("explorer.exe", args) : exec("/usr/bin/open", args)).catch(() => {});
+  if (/^https?:\/\//i.test(url)) return opener([url]);
+  if (!url.startsWith("file:")) return;
+  const p = decodeURI(url.replace(/^file:\/\/\/?/, ""));
+  let path = p.startsWith("~") ? home() + p.slice(1) : /^[A-Za-z]:/.test(p) ? p : "/" + p;
+  if (WIN()) path = path.replace(/\//g, "\\");
+  const name = path.split(/[\\/]/).pop();
+  if (VIEWABLE.test(name) || !name.includes(".")) return opener([path]);
+  return opener(WIN() ? [`/select,${path}`] : ["-R", path]);
+}
+
 // botsagent gives messages as {id, role, text, tools: [{name, detail}], at: ms}; the rows want names and details apart.
 function toMessage(m) {
   const calls = m.tools ?? [];
@@ -679,7 +698,8 @@ export default class BotChat extends View {
             .child(div().flex_none().text_color(t.muted).child(d.name))
             .child(div().min_w(0).truncate().text_color(t.dim).child(d.detail))))))
         .when(Boolean(m.text), (el) => el.child(v_flex().gap(8).text_color(t.foreground).children((m.parts ??= splitFences(m.text)).map((p, i) => {
-          const view = TextView.markdown(`m-${m.id}-${i}-${this.selGen.get(m.id) ?? 0}`, p.md).selectable(true).on_selection_change((s, cx) => this.copySelection(m, s, cx));
+          const view = TextView.markdown(`m-${m.id}-${i}-${this.selGen.get(m.id) ?? 0}`, p.code === undefined ? linkPaths(p.md) : p.md)
+            .selectable(true).on_selection_change((s, cx) => this.copySelection(m, s, cx)).on_link_click((url) => openLink(url));
           if (p.code === undefined) return div().child(view);
           // A code block copies its code alone (without the fence) from the button at its top right, as in Claude.
           const key = `${m.id}-code-${i}`;

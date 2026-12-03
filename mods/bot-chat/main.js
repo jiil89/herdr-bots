@@ -79,6 +79,7 @@ function startersOf(soul) {
 }
 
 // A reply split at its fenced code blocks, so each block gets its own Copy button (TextView has no block actions).
+// The language is taken off the fence: TextView draws its name in the block's top right and colors no code by it.
 // A fence not closed yet (a reply still being written) runs to the end.
 function splitFences(text) {
   const parts = [];
@@ -88,15 +89,15 @@ function splitFences(text) {
     if (code) {
       code.lines.push(line);
       if (new RegExp(`^ {0,3}${code.fence[0]}{${code.fence.length},}\\s*$`).test(line)) {
-        parts.push({ md: code.lines.join("\n"), code: code.lines.slice(1, -1).join("\n") });
+        parts.push({ md: code.lines.join("\n"), lang: code.lang, code: code.lines.slice(1, -1).join("\n") });
         code = null;
       }
       continue;
     }
     const open = /^ {0,3}(`{3,}|~{3,})/.exec(line);
-    if (open) { flush(); code = { fence: open[1], lines: [line] }; } else prose.push(line);
+    if (open) { flush(); code = { fence: open[1], lang: line.slice(open[0].length).trim().split(/\s/)[0], lines: [open[0]] }; } else prose.push(line);
   }
-  if (code) parts.push({ md: code.lines.join("\n"), code: code.lines.slice(1).join("\n") });
+  if (code) parts.push({ md: code.lines.join("\n"), lang: code.lang, code: code.lines.slice(1).join("\n") });
   flush();
   return parts;
 }
@@ -722,13 +723,14 @@ export default class BotChat extends View {
           const view = TextView.markdown(`m-${m.id}-${i}-${this.selGen.get(m.id) ?? 0}`, p.code === undefined ? linkPaths(p.md) : p.md)
             .selectable(true).on_selection_change((s, cx) => this.copySelection(m, s, cx)).on_link_click((url) => openLink(url));
           if (p.code === undefined) return div().child(view);
-          // A code block copies its code alone (without the fence) from the button at its top right, as in Claude.
+          // A code block copies its code alone (without the fence) from the button at the right of the line above it, where it
+          // covers neither the language nor a long line of code.
           const key = `${m.id}-code-${i}`;
-          return div().relative().child(view).child(div().id(`copy-${key}`).absolute().top(10).right(8).px(8).py(2).rounded(6)
-            .bg(t.background).border_1().border_color(t.border).text_size(11.5).cursor_pointer()
+          return v_flex().child(h_flex().items_center().pl(12).pr(6).py(3).border_t_1().border_l_1().border_r_1().border_color(t.border)
+            .text_size(11.5).text_color(t.dim).child(div().flex_1().min_w(0).truncate().child(p.lang)).child(div().id(`copy-${key}`).flex_none().px(8).py(2).rounded(6).cursor_pointer()
             .text_color(this.copied === key ? t.done : t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground))
             .on_click((_e, cx) => { cx.write_to_clipboard(p.code); this.copied = key; cx.notify(); cx.timer.after(1500, (cx) => { if (this.copied === key) { this.copied = null; cx.notify(); } }); })
-            .child(this.copied === key ? tr("복사됨", "Copied") : tr("복사", "Copy")));
+            .child(this.copied === key ? tr("복사됨", "Copied") : tr("복사", "Copy")))).child(view);
         }))))
         .when(m.images.length > 0, (el) => el.child(h_flex().flex_wrap().gap(8).children(this.pictures(m, m.images, t)))));
   }

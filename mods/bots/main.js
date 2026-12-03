@@ -596,6 +596,9 @@ export default class Bots extends View {
   gather(name, cx) {
     const there = gathered();
     const mine = there.find((p) => p.name === titleOf(name));
+    // A zoomed pane (its header's button, Ctrl+Shift+Z) hides the others, and pane.focus would only move the zoom: end it.
+    const zoomed = there.find((p) => p.zoomed);
+    if (zoomed) run("pane.zoom", { pane: zoomed.pane });
     if (mine) return run("pane.focus", { pane: mine.pane });
     if (there.length) run("pane.split", { pane: there.at(-1).pane, direction: "right", mod: "bot-chat", props: { bot: name } });
     else run("tab.new", { space: BOTS_SPACE, name: tr("봇 모아 보기", "Bots together"), mod: "bot-chat", props: { bot: name } });

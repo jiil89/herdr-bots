@@ -24,9 +24,17 @@ def put(name, text):
         f.write(text)
 
 
-titled = os.path.join(home, "titled.jsonl")
-with open(titled, "w", encoding="utf-8") as f:
-    f.write(json.dumps({"type": "custom-title", "customTitle": "topic"}, separators=(",", ":")) + "\n")
+def transcript(name, description):
+    """A named conversation with one script whose step name is description."""
+    path = os.path.join(home, name)
+    script = {"message": {"content": [{"type": "tool_use", "id": "t1", "name": "REPL", "input": {"description": description}}]}}
+    with open(path, "w", encoding="utf-8") as f:
+        for record in ({"type": "custom-title", "customTitle": "topic"}, script):
+            f.write(json.dumps(record, separators=(",", ":")) + "\n")
+    return path
+
+
+titled = transcript("titled.jsonl", "코드 읽기")
 
 
 def prompt(transcript=titled, text="hi"):
@@ -55,6 +63,10 @@ put("MEMORY.md", "mem\n- new")
 assert "+- new" in prompt()
 # An unnamed 1:1 conversation is reminded to name itself; rooms, DMs and schedules are not.
 assert "herdr-bot rename b1" in prompt(transcript=os.path.join(home, "missing.jsonl"))
-assert prompt(transcript=None, text='<pasted_content id="1">\n[room: r · 1]\nhi</pasted_content>') == ""
-assert prompt(transcript=None, text="[schedule] daily") == ""
+assert "herdr-bot rename" not in prompt(transcript=None, text='<pasted_content id="1">\n[room: r · 1]\nhi</pasted_content>')
+assert "herdr-bot rename" not in prompt(transcript=None, text="[schedule] daily")
+# A session with no script yet, or whose step names are not in its owner's language, is reminded of step names.
+assert "## Step names" in prompt(transcript=os.path.join(home, "missing.jsonl"))
+english = transcript("english.jsonl", "Read code")
+assert prompt(transcript=english) == "" and "## Step names" in prompt(transcript=english, text="코드 봐 줘")
 print("ok hook_prompt")

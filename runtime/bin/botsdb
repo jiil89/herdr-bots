@@ -1,0 +1,479 @@
+#!/usr/bin/python3 -I
+"""Local database helper for herdr bots (~/.herdr-bots/bots.db). Mods read and write the database only through this command.
+
+Values are always bound as SQL parameters (user text is never read as SQL). Output is one JSON value on stdout.
+
+  botsdb bots                         bots [{id,title,color,icon,...}]
+  botsdb bot-add <id>                 add a bot row (no-op if it exists)
+  botsdb set-title <id> <title>       display name (an empty string goes back to the id)
+  botsdb bot-config <id>              {provider, model, effort} (defaults when unset)
+  botsdb set-model <id> <model> <effort> [provider]   the bot's agent, model and effort (from its next start)
+  botsdb rooms                        rooms [{id,title,members,last}]
+  botsdb room-create [title]          create a room (the title may be empty) -> {"id"}
+  botsdb room-rename <room> <title>   rename a room
+  botsdb room-remove-member <room> <bot>   remove a bot from a room (and its room session id)
+  botsdb room-set-host <room> <bot>   change the host (first member)
+  botsdb room-archive <room>          leave a room: hide it from the list (history stays)
+  botsdb bot-remove <bot>             delete the bot row, its memberships, session index and DMs (room history stays)
+  botsdb room-add <room> <bot>        add a bot to a room (the first one is the host)
+  botsdb room-read <room> [after]     room info + events with seq > after
+  botsdb room-append <room> <json>... add events. send/done are unique per (room, kind, message id, bot); a repeat is ignored -> {"inserted":[true|false,...]}
+  botsdb room-members <room>          members and their room-only session ids [{bot, session}] (created when missing)
+  botsdb relay-snapshot               what one relay pass needs: {rooms:[room + {meta, events, sessions}], dms:{queued, sent}}
+  botsdb room-touch <room> <bot>      set that member's last room-session activity to now
+  botsdb room-idle <minutes>          room sessions idle longer than that [{room, bot, session}]
+  botsdb room-mark-read <room> <seq>  mark the room read up to that event
+  botsdb dm-send <from> <to> <text>   a direct message between bots. At most 4 hops; a reply to the sender is notify-only -> {id} | {error}
+  botsdb dm-list <state>              DMs that are queued | sent
+  botsdb dm-mark <id> <state> [reply] set a DM's state (sent, done) and store the reply
+  botsdb migrate                      move old files (bot.json, rooms/*/room.json, room.jsonl) into the database (safe to rerun)
+  botsdb usage                        CPU and memory of Herdr and everything it started -> {cpu (% of all cores), mem (bytes), procs}
+"""
+import json
+import os
+import re
+import sqlite3
+import sys
+import time
+
+HOME = os.path.expanduser("~/.herdr-bots")
+# Bots are conversational, so latency matters. Measured 2026-11-25 (short answer, warm cache, API time):
+# Opus 5.5·medium 3.5~7.8s, Opus·low 2.1~2.4s, Sonnet 5.5·low 0.8s, Haiku 5.5·low 0.85s.
+DEFAULT_PROVIDER = "claude"
+DEFAULT_MODEL = "claude-sonnet-5-5"
+DEFAULT_EFFORT = "low"
+# Agents botsagent can start (herdr-bot exec). Sessions, transcripts and model lists live in botsagent.
+PROVIDERS = ("claude", "codex", "pi", "copilot", "grok", "kimi", "crush", "gemini")
+DB = os.path.join(HOME, "bots.db")
+DM_MAX_HOPS = 4          # same as Hermes bot_loop_guard.max_hops
+DM_MAX_CHARS = 16_000
+OKABE = ["#0072B2", "#E69F00", "#009E73", "#CC79A7", "#D55E00", "#56B4E9"]
+
+SCHEMA = """
+create table if not exists bots (
+  id text primary key,
+  title text,
+  created_at text not null
+);
+create table if not exists sessions (
+  bot text not null,
+  session_id text not null,
+  title text,
+  last_at real not null,
+  primary key (bot, session_id)
+);
+create table if not exists rooms (
+  id text primary key,
+  title text not null,
+  created_at text not null
+);
+create table if not exists room_members (
+  room text not null,
+  bot text not null,
+  position integer not null,
+  primary key (room, bot)
+);
+create table if not exists room_events (
+  seq integer primary key autoincrement,
+  room text not null,
+  kind text not null,          -- msg | send | done
+  msg_id text not null,        -- msg: this message's id; send/done: the target message's id
+  sender text,                 -- msg: owner | bot id
+  bot text,                    -- send/done: the receiving bot
+  body text,                   -- msg: the text
+  hop integer,
+  reply_to text,
+  reply text,
+  silent integer,
+  at text not null
+);
+-- The database refuses sending the same message to the same bot twice or recording its reply twice (msg rows have a null bot and are not affected).
+create unique index if not exists room_events_once on room_events (room, kind, msg_id, bot) where kind in ('send', 'done');
+create index if not exists room_events_room on room_events (room, seq);
+"""
+
+
+def connect():
+    db = sqlite3.connect(DB, timeout=5)
+    db.row_factory = sqlite3.Row
+    db.execute("pragma journal_mode=wal")
+    db.executescript(SCHEMA)
+    # Columns added later: skip when they already exist.
+    for table, column, kind in (("bots", "model", "text"), ("bots", "effort", "text"), ("bots", "provider", "text"),
+                                ("room_events", "root", "text"), ("room_events", "needs", "integer"),
+                                ("room_members", "session_id", "text"), ("room_members", "last_active", "real"),
+                                ("rooms", "last_read_seq", "integer"), ("rooms", "archived", "integer")):
+        if column not in {r["name"] for r in db.execute(f"pragma table_info({table})")}:
+            db.execute(f"alter table {table} add column {column} {kind}")
+    db.executescript("""
+    create table if not exists dms (
+      id text primary key, chain text not null, hop integer not null,
+      from_bot text not null, to_bot text not null, body text not null,
+      expects_reply integer not null, answers text,
+      state text not null,            -- queued | sent | done
+      reply text, at text not null, done_at text
+    );""")
+    return db
+
+
+def now():
+    return time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime()) + "Z"
+
+
+def out(value):
+    print(json.dumps(value, ensure_ascii=False))
+
+
+# ── usage: what Herdr (herdr-app, herdr-core and every terminal and agent under them) costs ──
+# Under botsd this module stays loaded, so CPU is measured since the previous call; a fresh process samples 0.5 s.
+_last = None   # (time.monotonic(), {pid: cpu seconds})
+
+
+def herdr_tree(parents):
+    """parents {pid: (ppid, name)} -> the pids of herdr-app and herdr-core and all their descendants."""
+    kids = {}
+    for pid, (ppid, _) in parents.items():
+        kids.setdefault(ppid, []).append(pid)
+    todo = [pid for pid, (_, name) in parents.items() if re.fullmatch(r"herdr-(app|core)(\.exe)?", os.path.basename(name), re.I)]
+    seen = set()
+    while todo:
+        pid = todo.pop()
+        if pid not in seen:
+            seen.add(pid)
+            todo += kids.get(pid, [])
+    return seen | {os.getpid()}   # botsd runs detached, outside the tree
+
+
+def _win_sample():
+    """{pid: (cpu seconds, private bytes)} for Herdr's processes, through the Win32 API (no process started)."""
+    import ctypes
+    from ctypes import wintypes as w
+
+    class Entry(ctypes.Structure):
+        _fields_ = [("dwSize", w.DWORD), ("cntUsage", w.DWORD), ("pid", w.DWORD), ("heap", ctypes.c_size_t),
+                    ("module", w.DWORD), ("threads", w.DWORD), ("ppid", w.DWORD), ("pri", ctypes.c_long),
+                    ("flags", w.DWORD), ("exe", ctypes.c_wchar * 260)]
+
+    class Memory(ctypes.Structure):   # PROCESS_MEMORY_COUNTERS_EX
+        _fields_ = [("cb", w.DWORD), ("faults", w.DWORD)] + [(n, ctypes.c_size_t) for n in (
+            "peak_ws", "ws", "qpp_peak", "qpp", "qnp_peak", "qnp", "pagefile", "pagefile_peak", "private")]
+
+    k = ctypes.WinDLL("kernel32")
+    k.CreateToolhelp32Snapshot.restype = k.OpenProcess.restype = w.HANDLE
+    k.CreateToolhelp32Snapshot.argtypes = [w.DWORD, w.DWORD]
+    k.Process32FirstW.argtypes = k.Process32NextW.argtypes = [w.HANDLE, ctypes.POINTER(Entry)]
+    k.OpenProcess.argtypes = [w.DWORD, w.BOOL, w.DWORD]
+    k.CloseHandle.argtypes = [w.HANDLE]
+    k.GetProcessTimes.argtypes = [w.HANDLE] + [ctypes.POINTER(ctypes.c_ulonglong)] * 4
+    k.K32GetProcessMemoryInfo.argtypes = [w.HANDLE, ctypes.POINTER(Memory), w.DWORD]
+
+    parents, e = {}, Entry()
+    e.dwSize = ctypes.sizeof(Entry)
+    snap = k.CreateToolhelp32Snapshot(2, 0)   # TH32CS_SNAPPROCESS
+    ok = k.Process32FirstW(snap, ctypes.byref(e))
+    while ok:
+        parents[e.pid] = (e.ppid, e.exe)
+        ok = k.Process32NextW(snap, ctypes.byref(e))
+    k.CloseHandle(snap)
+
+    sample = {}
+    for pid in herdr_tree(parents):
+        h = k.OpenProcess(0x1000, False, pid)   # PROCESS_QUERY_LIMITED_INFORMATION
+        if not h:
+            continue
+        t = [ctypes.c_ulonglong() for _ in range(4)]
+        m = Memory()
+        m.cb = ctypes.sizeof(Memory)
+        if k.GetProcessTimes(h, *map(ctypes.byref, t)) and k.K32GetProcessMemoryInfo(h, ctypes.byref(m), m.cb):
+            sample[pid] = ((t[2].value + t[3].value) / 1e7, m.private)   # kernel + user, 100 ns units
+        k.CloseHandle(h)
+    return sample
+
+
+def usage():
+    global _last
+    if os.name != "nt":
+        import subprocess
+        rows = [line.split(None, 4) for line in subprocess.run(["ps", "-axo", "pid=,ppid=,rss=,%cpu=,comm="],
+                                                              capture_output=True, text=True).stdout.splitlines()]
+        rows = {int(r[0]): r for r in rows if len(r) == 5}
+        tree = herdr_tree({pid: (int(r[1]), r[4]) for pid, r in rows.items()})
+        mine = [rows[pid] for pid in tree if pid in rows]
+        return {"cpu": round(sum(float(r[3]) for r in mine) / os.cpu_count(), 1),
+                "mem": sum(int(r[2]) for r in mine) * 1024, "procs": len(mine)}
+    if _last is None:
+        _last = (time.monotonic(), {pid: cpu for pid, (cpu, _) in _win_sample().items()})
+        time.sleep(0.5)
+    at, sample = time.monotonic(), _win_sample()
+    was, cpu_before = _last
+    # A process that started since the last call used all its CPU time since then.
+    used = sum(max(0.0, cpu - cpu_before.get(pid, 0.0)) for pid, (cpu, _) in sample.items())
+    _last = (at, {pid: cpu for pid, (cpu, _) in sample.items()})
+    return {"cpu": round(used / max(at - was, 1e-3) / os.cpu_count() * 100, 1),
+            "mem": sum(mem for _, mem in sample.values()), "procs": len(sample)}
+
+
+def bot_ids():
+    return sorted(d for d in os.listdir(HOME) if os.path.isfile(os.path.join(HOME, d, "CLAUDE.md")))
+
+
+ICONS = os.path.join(os.environ.get("HERDR_APP_HOME") or os.path.join(os.path.expanduser("~"), ".config", "herdr-app"), "bot-icons")
+
+
+def icon_of(bot):
+    # herdr-bot icon copies the picture to <app home>/bot-icons/<bot>-<time>.<ext>; the app draws it from that relative path.
+    try:
+        return next((f"bot-icons/{f}" for f in sorted(os.listdir(ICONS), reverse=True) if f.startswith(bot + "-")), None)
+    except OSError:
+        return None
+
+
+def bots(db):
+    for bot in bot_ids():
+        db.execute("insert or ignore into bots (id, created_at) values (?, ?)", (bot, now()))
+    db.commit()
+    ids = bot_ids()
+    rows = {r["id"]: r for r in db.execute("select id, title, model, effort, provider from bots")}
+    return [{"id": b, "title": (rows[b]["title"] or b) if b in rows else b, "color": OKABE[i % len(OKABE)], "icon": icon_of(b),
+             "provider": (rows[b]["provider"] if b in rows else None) or DEFAULT_PROVIDER,
+             "model": (rows[b]["model"] if b in rows else None) or DEFAULT_MODEL,
+             "effort": (rows[b]["effort"] if b in rows else None) or DEFAULT_EFFORT} for i, b in enumerate(ids)]
+
+
+def members(db, room):
+    return [r["bot"] for r in db.execute("select bot from room_members where room = ? order by position", (room,))]
+
+
+def rooms(db):
+    result = []
+    for r in db.execute("select id, title, coalesce(last_read_seq, 0) as read from rooms where archived is null order by created_at"):
+        last = db.execute("select max(at) from room_events where room = ? and kind = 'msg'", (r["id"],)).fetchone()[0]
+        unread, needs = db.execute("select count(*), coalesce(max(needs), 0) from room_events where room = ? and kind = 'msg' "
+                                   "and sender != 'owner' and seq > ?", (r["id"], r["read"])).fetchone()
+        result.append({"id": r["id"], "title": r["title"], "members": members(db, r["id"]), "last": last or "",
+                       "unread": unread, "needs": bool(needs)})
+    return result
+
+
+def room_members(db, room):
+    import uuid
+    result = []
+    for r in db.execute("select bot, session_id from room_members where room = ? order by position", (room,)).fetchall():
+        sid = r["session_id"]
+        if not sid:
+            sid = str(uuid.uuid4())
+            db.execute("update room_members set session_id = ? where room = ? and bot = ?", (sid, room, r["bot"]))
+        result.append({"bot": r["bot"], "session": sid})
+    db.commit()
+    return result
+
+
+def dm_send(db, sender, target, body):
+    known = set(bot_ids())
+    if target not in known:
+        return {"error": f"no such bot: {target}. bots: {', '.join(sorted(known))}"}
+    if target == sender:
+        return {"error": "cannot message yourself"}
+    if not body.strip() or len(body) > DM_MAX_CHARS:
+        return {"error": f"message must be 1-{DM_MAX_CHARS} characters"}
+    # If this bot is answering a DM right now (received, not finished), continue that chain.
+    answering = db.execute("select * from dms where to_bot = ? and state = 'sent' order by at desc limit 1", (sender,)).fetchone()
+    chain, hop = (answering["chain"], answering["hop"] + 1) if answering else ("c" + format(int(time.time() * 1000), "x"), 1)
+    if hop > DM_MAX_HOPS:
+        return {"error": f"this exchange already used {DM_MAX_HOPS} bot-to-bot messages; answer in your final message instead"}
+    if db.execute("select 1 from dms where chain = ? and to_bot = ? and body = ?", (chain, target, body)).fetchone():
+        return {"error": "same message already sent to that bot in this exchange"}
+    # Sending to the bot that woke you is a reply: it is notify-only and does not wake that bot for an answer (same rule as Hermes).
+    expects = 0 if answering and answering["from_bot"] == target else 1
+    dm = "d" + format(int(time.time() * 1000), "x") + os.urandom(2).hex()
+    db.execute("insert into dms (id, chain, hop, from_bot, to_bot, body, expects_reply, answers, state, at) values (?,?,?,?,?,?,?,?, 'queued', ?)",
+               (dm, chain, hop, sender, target, body, expects, answering["id"] if answering else None, now()))
+    db.commit()
+    return {"id": dm, "hop": hop, "expects_reply": bool(expects)}
+
+
+def event_json(r):
+    e = {"seq": r["seq"], "t": r["kind"], "id": r["msg_id"], "at": r["at"]}
+    for key, col in (("from", "sender"), ("bot", "bot"), ("text", "body"), ("hop", "hop"), ("replyTo", "reply_to"), ("reply", "reply"), ("root", "root")):
+        if r[col] is not None:
+            e[key] = r[col]
+    if r["silent"]:
+        e["silent"] = True
+    if r["needs"]:
+        e["needs"] = True
+    return e
+
+
+def room_read(db, room, after=0):
+    meta = db.execute("select title, archived from rooms where id = ?", (room,)).fetchone()
+    events = [event_json(r) for r in db.execute("select * from room_events where room = ? and seq > ? order by seq", (room, after))]
+    return {"meta": {"title": meta["title"] if meta else "", "members": members(db, room), "archived": bool(meta and meta["archived"])}, "events": events}
+
+
+def dm_list(db, state):
+    return [dict(r) for r in db.execute("select * from dms where state = ? order by at", (state,))]
+
+
+def append(db, room, event):
+    cur = db.execute(
+        "insert or ignore into room_events (room, kind, msg_id, sender, bot, body, hop, reply_to, reply, silent, at, root, needs) values (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        (room, event["t"], event["id"], event.get("from"), event.get("bot"), event.get("text"), event.get("hop"),
+         event.get("replyTo"), event.get("reply"), 1 if event.get("silent") else None, event.get("at") or now(),
+         event.get("root"), 1 if event.get("needs") else None))
+    return cur.rowcount == 1
+
+
+def migrate(db):
+    for bot in bot_ids():
+        title = None
+        path = os.path.join(HOME, bot, "bot.json")
+        if os.path.isfile(path):
+            try:
+                title = json.load(open(path, encoding="utf-8")).get("title")
+            except ValueError:
+                pass
+        db.execute("insert into bots (id, title, created_at) values (?, ?, ?) on conflict (id) do update set title = coalesce(bots.title, excluded.title)", (bot, title, now()))
+    rooms_dir = os.path.join(HOME, "rooms")
+    for room in (sorted(os.listdir(rooms_dir)) if os.path.isdir(rooms_dir) else []):
+        meta_path = os.path.join(rooms_dir, room, "room.json")
+        if not os.path.isfile(meta_path):
+            continue
+        meta = json.load(open(meta_path, encoding="utf-8"))
+        db.execute("insert or ignore into rooms (id, title, created_at) values (?, ?, ?)", (room, meta.get("title") or room, now()))
+        for i, bot in enumerate(meta.get("members", [])):
+            db.execute("insert or ignore into room_members (room, bot, position) values (?, ?, ?)", (room, bot, i))
+        log = os.path.join(rooms_dir, room, "room.jsonl")
+        already = db.execute("select count(*) from room_events where room = ?", (room,)).fetchone()[0]
+        if os.path.isfile(log) and already == 0:
+            for line in open(log, encoding="utf-8"):
+                if line.strip():
+                    append(db, room, json.loads(line))
+    db.commit()
+    return {"bots": len(bot_ids()), "rooms": db.execute("select count(*) from rooms").fetchone()[0],
+            "events": db.execute("select count(*) from room_events").fetchone()[0]}
+
+
+def main(argv):
+    if not argv:
+        print(__doc__)
+        return 2
+    cmd, args = argv[0], argv[1:]
+    if cmd == "usage":   # needs no database
+        out(usage())
+        return 0
+    db = connect()
+    if cmd == "bots":
+        out(bots(db))
+    elif cmd == "bot-add":
+        db.execute("insert or ignore into bots (id, created_at) values (?, ?)", (args[0], now()))
+        db.commit()
+        out({"ok": True})
+    elif cmd == "set-title":
+        db.execute("insert into bots (id, title, created_at) values (?, ?, ?) on conflict (id) do update set title = excluded.title",
+                   (args[0], args[1].strip() or None, now()))
+        db.commit()
+        out({"ok": True})
+    elif cmd == "bot-config":
+        row = db.execute("select model, effort, provider from bots where id = ?", (args[0],)).fetchone()
+        out({"provider": (row and row["provider"]) or DEFAULT_PROVIDER, "model": (row and row["model"]) or DEFAULT_MODEL,
+             "effort": (row and row["effort"]) or DEFAULT_EFFORT})
+    elif cmd == "set-model":
+        provider = args[3] if len(args) > 3 else None
+        # The model and effort become agent arguments (Codex reads effort as TOML): allow plain names only.
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,63}", args[1]) or not re.fullmatch(r"[a-z]{2,12}", args[2]) \
+                or (provider and provider not in PROVIDERS):
+            print(f"usage: set-model <bot> <model> <effort a-z> [{'|'.join(PROVIDERS)}]", file=sys.stderr)
+            return 2
+        db.execute("insert into bots (id, model, effort, provider, created_at) values (?, ?, ?, ?, ?) "
+                   "on conflict (id) do update set model = excluded.model, effort = excluded.effort, "
+                   "provider = coalesce(excluded.provider, bots.provider)", (args[0], args[1], args[2], provider, now()))
+        db.commit()
+        out({"ok": True})
+    elif cmd == "rooms":
+        out(rooms(db))
+    elif cmd == "room-create":
+        room = "r" + format(int(time.time() * 1000), "x")
+        db.execute("insert into rooms (id, title, created_at) values (?, ?, ?)", (room, (args[0] if args else "").strip(), now()))
+        db.commit()
+        out({"id": room})
+    elif cmd == "room-rename":
+        db.execute("update rooms set title = ? where id = ?", (args[1].strip(), args[0]))
+        db.commit()
+        out({"ok": True})
+    elif cmd == "room-remove-member":
+        db.execute("delete from room_members where room = ? and bot = ?", (args[0], args[1]))
+        db.commit()
+        out({"members": members(db, args[0])})
+    elif cmd == "room-set-host":
+        order = [args[1]] + [b for b in members(db, args[0]) if b != args[1]]
+        for i, bot in enumerate(order):
+            db.execute("update room_members set position = ? where room = ? and bot = ?", (i, args[0], bot))
+        db.commit()
+        out({"members": members(db, args[0])})
+    elif cmd == "room-archive":
+        db.execute("update rooms set archived = 1 where id = ?", (args[0],))
+        db.commit()
+        out({"ok": True})
+    elif cmd == "bot-remove":
+        bot = args[0]
+        for sql in ("delete from bots where id = ?", "delete from room_members where bot = ?", "delete from sessions where bot = ?",
+                    "delete from dms where from_bot = ? or to_bot = ?"):
+            db.execute(sql, (bot, bot) if sql.count("?") == 2 else (bot,))
+        db.commit()
+        out({"ok": True})
+    elif cmd == "room-add":
+        position = db.execute("select coalesce(max(position) + 1, 0) from room_members where room = ?", (args[0],)).fetchone()[0]
+        db.execute("insert or ignore into room_members (room, bot, position) values (?, ?, ?)", (args[0], args[1], position))
+        db.commit()
+        out({"members": members(db, args[0])})
+    elif cmd == "room-read":
+        out(room_read(db, args[0], int(args[1]) if len(args) > 1 else 0))
+    elif cmd == "room-append":
+        room = args[0]
+        inserted = [append(db, room, json.loads(raw)) for raw in args[1:]]
+        db.commit()
+        out({"inserted": inserted})
+    elif cmd == "room-members":
+        out(room_members(db, args[0]))
+    elif cmd == "relay-snapshot":
+        # One process per relay pass instead of 3 + 2 per room: starting python3 costs far more than these queries.
+        out({"rooms": [{**room, **room_read(db, room["id"]), "sessions": room_members(db, room["id"])} for room in rooms(db)],
+             "dms": {"queued": dm_list(db, "queued"), "sent": dm_list(db, "sent")}})
+    elif cmd == "room-touch":
+        db.execute("update room_members set last_active = ? where room = ? and bot = ?", (time.time(), args[0], args[1]))
+        db.commit()
+        out({"ok": True})
+    elif cmd == "room-idle":
+        cutoff = time.time() - float(args[0]) * 60
+        out([{"room": r["room"], "bot": r["bot"], "session": r["session_id"]} for r in db.execute(
+            "select room, bot, session_id from room_members where session_id is not null and last_active is not null and last_active < ?", (cutoff,))])
+    elif cmd == "room-mark-read":
+        db.execute("update rooms set last_read_seq = max(coalesce(last_read_seq, 0), ?) where id = ?", (int(args[1]), args[0]))
+        db.commit()
+        out({"ok": True})
+    elif cmd == "dm-send":
+        out(dm_send(db, args[0], args[1].lstrip("@"), args[2]))
+    elif cmd == "dm-list":
+        out(dm_list(db, args[0]))
+    elif cmd == "dm-mark":
+        dm_id, state, reply = args[0], args[1], (args[2] if len(args) > 2 else None)
+        db.execute("update dms set state = ?, reply = coalesce(?, reply), done_at = case when ? = 'done' then ? else done_at end where id = ?",
+                   (state, reply, state, now(), dm_id))
+        row = db.execute("select * from dms where id = ?", (dm_id,)).fetchone()
+        # When a DM that expected a reply is done, return the reply to the sender. That is one more hop of the same chain, notify-only.
+        if state == "done" and reply and row and row["expects_reply"] and row["hop"] < DM_MAX_HOPS:
+            back = "d" + format(int(time.time() * 1000), "x") + os.urandom(2).hex()
+            db.execute("insert into dms (id, chain, hop, from_bot, to_bot, body, expects_reply, answers, state, at) values (?,?,?,?,?,?,0,?, 'queued', ?)",
+                       (back, row["chain"], row["hop"] + 1, row["to_bot"], row["from_bot"], reply, dm_id, now()))
+        db.commit()
+        out({"ok": True})
+    elif cmd == "migrate":
+        out(migrate(db))
+    else:
+        print("unknown command: " + cmd, file=sys.stderr)
+        return 2
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

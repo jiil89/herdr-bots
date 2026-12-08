@@ -100,7 +100,7 @@ def connect():
     db.executescript(SCHEMA)
     # Columns added later: skip when they already exist.
     for table, column, kind in (("bots", "model", "text"), ("bots", "effort", "text"), ("bots", "provider", "text"),
-                                ("room_events", "root", "text"), ("room_events", "needs", "integer"),
+                                ("room_events", "root", "text"), ("room_events", "needs", "integer"), ("room_events", "turn", "text"),
                                 ("room_members", "session_id", "text"), ("room_members", "last_active", "real"),
                                 ("rooms", "last_read_seq", "integer"), ("rooms", "archived", "integer")):
         if column not in {r["name"] for r in db.execute(f"pragma table_info({table})")}:
@@ -294,7 +294,7 @@ def dm_send(db, sender, target, body):
 
 def event_json(r):
     e = {"seq": r["seq"], "t": r["kind"], "id": r["msg_id"], "at": r["at"]}
-    for key, col in (("from", "sender"), ("bot", "bot"), ("text", "body"), ("hop", "hop"), ("replyTo", "reply_to"), ("reply", "reply"), ("root", "root")):
+    for key, col in (("from", "sender"), ("bot", "bot"), ("text", "body"), ("hop", "hop"), ("replyTo", "reply_to"), ("reply", "reply"), ("root", "root"), ("turn", "turn")):
         if r[col] is not None:
             e[key] = r[col]
     if r["silent"]:
@@ -316,10 +316,10 @@ def dm_list(db, state):
 
 def append(db, room, event):
     cur = db.execute(
-        "insert or ignore into room_events (room, kind, msg_id, sender, bot, body, hop, reply_to, reply, silent, at, root, needs) values (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        "insert or ignore into room_events (room, kind, msg_id, sender, bot, body, hop, reply_to, reply, silent, at, root, needs, turn) values (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
         (room, event["t"], event["id"], event.get("from"), event.get("bot"), event.get("text"), event.get("hop"),
          event.get("replyTo"), event.get("reply"), 1 if event.get("silent") else None, event.get("at") or now(),
-         event.get("root"), 1 if event.get("needs") else None))
+         event.get("root"), 1 if event.get("needs") else None, event.get("turn")))
     return cur.rowcount == 1
 
 

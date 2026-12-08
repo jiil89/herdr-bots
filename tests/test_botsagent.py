@@ -26,7 +26,7 @@ def check(name, messages, tool="bash"):
     roles = [(m["role"], m["text"], [t["name"] for t in m.get("tools", [])]) for m in messages]
     want = [("user", "[room: r · m1] hi", []), ("assistant", "done", [tool])]
     assert roles == want, (name, roles)
-    assert agent.answer_after(messages, "m1") == {"text": "done"}, name
+    assert agent.answer_after(messages, "m1")["text"] == "done", name
     print("ok", name)
 
 
@@ -84,7 +84,7 @@ assert agent.answer_after([{"role": "user", "text": "m9"}], "m9") is None
 # Stock lines for no reply are quiet too (Claude Code writes "No response requested." when it resumes an unanswered turn); a longer reply is not.
 for line in ("No response requested.", "no response needed", "Nothing to add.", "할 말 없음"):
     assert agent.answer_after([{"role": "user", "text": "m9"}, {"role": "assistant", "text": line, "tools": []}], "m9") == {"silent": True}, line
-assert agent.answer_after([{"role": "user", "text": "m9"}, {"role": "assistant", "text": "Nothing to add. The job ran.", "tools": []}], "m9") == {"text": "Nothing to add. The job ran."}
+assert agent.answer_after([{"role": "user", "text": "m9"}, {"role": "assistant", "text": "Nothing to add. The job ran.", "tools": []}], "m9")["text"] == "Nothing to add. The job ran."
 # The reply is all the text after the last tool call (Claude marks no final answer), every paragraph of it; without tools, the whole turn.
 msgs = P["claude"].parse(write([
     {"type": "user", "uuid": "u", "timestamp": ts, "message": {"content": "[room: r · m2] hi"}},
@@ -94,8 +94,8 @@ msgs = P["claude"].parse(write([
     {"type": "assistant", "uuid": "c", "timestamp": ts, "message": {"content": [{"type": "text", "text": "three"}]}},
     {"type": "user", "uuid": "v", "timestamp": ts, "message": {"content": "[room: r · m3] again"}},
     {"type": "assistant", "uuid": "d", "timestamp": ts, "message": {"content": [{"type": "text", "text": "first\n\nsecond"}]}}]))
-assert agent.answer_after(msgs, "m2") == {"text": "one\n\ntwo\n\nthree"}, msgs
-assert agent.answer_after(msgs, "m3") == {"text": "first\n\nsecond"}, msgs
+assert agent.answer_after(msgs, "m2") == {"text": "one\n\ntwo\n\nthree", "turn": "u"}, msgs
+assert agent.answer_after(msgs, "m3") == {"text": "first\n\nsecond", "turn": "v"}, msgs
 assert "cut" not in msgs[1]
 assert agent.user_entry("u", '\n\n<pasted_content id="5">\n[room: r · m9]\nhi\n</pasted_content id="5">\n', None)["text"] == "[room: r · m9]\nhi"
 assert P["codex"].argv("gpt-x", "low", "abc", False)[:2] == ["codex", "resume"] and P["codex"].argv("gpt-x", "low", None, True)[0] == "codex"

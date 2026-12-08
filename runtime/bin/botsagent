@@ -995,7 +995,8 @@ def answer_after(messages, marker):
     text = (last.get("final") or last["text"].split("\n\n")[-1] if last["text"] else "").strip()
     if not text or QUIET.fullmatch(text):
         return {"silent": True}
-    return {"text": text}
+    # Messages typed while the agent is busy reach it as one prompt: turn lets the room post that one answer once.
+    return {"text": text, "turn": messages[start].get("id")}
 
 
 def conversation_since(bot, since_s):

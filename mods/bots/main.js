@@ -387,6 +387,8 @@ export default class Bots extends View {
     const stopSeq = Math.max(0, ...events.filter((e) => e.t === "stop").map((e) => e.seq));
     const sent = new Map(events.filter((e) => e.t === "send").map((e) => [`${e.id}:${e.bot}`, e]));
     const done = new Set(events.filter((e) => e.t === "done").map((e) => `${e.id}:${e.bot}`));
+    // Messages typed while a bot is busy reach it as one prompt, and its one answer is the reply to each of them: post it once.
+    const answered = new Map(events.filter((e) => e.t === "done" && e.turn).map((e) => [`${e.bot}:${e.turn}`, e.reply]));
     for (const msg of msgs.values()) {
       const root = rootOf(msg);
       // Requests that started before Stop was pressed go no further.
@@ -419,13 +421,16 @@ export default class Bots extends View {
       const reply = await replyIn(event.bot, room, sessions[event.bot], event.id);
       if (!reply) continue;
       if (reply.silent) { await appendRoom(room, { t: "done", id: event.id, bot: event.bot, silent: true }); continue; }
+      const turn = reply.turn && `${event.bot}:${reply.turn}`;
+      if (turn && answered.has(turn)) { await appendRoom(room, { t: "done", id: event.id, bot: event.bot, reply: answered.get(turn), turn: reply.turn }); continue; }
       const id = newId();
       const needs = needsOwner(reply.text);
       const root = event.root ?? rootOf(msgs.get(event.id) ?? { id: event.id, from: "owner" });
       // Write the reply and its done mark together so an interruption cannot post the same reply twice.
       const [posted] = await appendRoom(room,
         { t: "msg", id, from: event.bot, text: reply.text, hop: event.hop, replyTo: event.id, root, needs },
-        { t: "done", id: event.id, bot: event.bot, reply: id });
+        { t: "done", id: event.id, bot: event.bot, reply: id, turn: reply.turn });
+      if (turn) answered.set(turn, id);
       if (posted && needs) {
         notify({ title: roomTitle(meta), body: tr(`${titleOf(event.bot)}: 확인이 필요해요`, `${titleOf(event.bot)} needs you`), level: "warning", action: { name: `bots.room-${room}` } });
       }

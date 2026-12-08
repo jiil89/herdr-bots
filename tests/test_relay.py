@@ -24,7 +24,7 @@ globalThis.STUB = new Proxy({}, { get: (_, k) => ({
 globalThis.fetch = async (_url, { body }) => {
   const { script, args } = JSON.parse(body);
   calls.push([script, ...args]);
-  const stdout = script === "botsdb" ? JSON.stringify({ inserted: args.slice(2).map(() => true) }) : "null";
+  const stdout = script === "botsdb" ? JSON.stringify({ inserted: args.slice(2).map(() => true) }) : JSON.stringify(globalThis.REPLY ?? null);
   return { ok: true, json: async () => ({ code: 0, stdout, stderr: "" }) };
 };
 const bots = await import("./bots.mjs");
@@ -53,6 +53,17 @@ assert.deepEqual([script, command, roomId, done], ["botsdb", "room-append", "r",
 await relay([{ t: "stop", id: "s", seq: 1 }, { t: "msg", id: "m2", from: "owner", text: "hi", hop: 0, seq: 2 }, { t: "send", id: "m2", bot: "a", hop: 1, root: "m2", seq: 3 }]);
 assert.deepEqual(calls, [["botsagent", "reply", "a", "r", "s1", "m2"]]);
 console.log("ok stop closes earlier sends");
+
+// F: messages typed while a bot was busy reach it as one prompt: its one answer is posted once, and both sends point at it.
+globalThis.REPLY = { text: "대기 중입니다", turn: "u1" };
+await relay([{ t: "msg", id: "m3", from: "owner", text: "뭐해", hop: 0, seq: 1 }, { t: "msg", id: "m4", from: "owner", text: "뭐하냐", hop: 0, seq: 2 },
+  { t: "send", id: "m3", bot: "a", hop: 1, root: "m3", seq: 3 }, { t: "send", id: "m4", bot: "a", hop: 1, root: "m4", seq: 4 }]);
+const appended = calls.filter(([s, c]) => s === "botsdb" && c === "room-append").flatMap(([, , , ...raw]) => raw.map((r) => JSON.parse(r)));
+const posts = appended.filter((e) => e.t === "msg");
+assert.equal(posts.length, 1, JSON.stringify(appended));
+assert.deepEqual(appended.filter((e) => e.t === "done").map((e) => [e.id, e.reply, e.turn]), [["m3", posts[0].id, "u1"], ["m4", posts[0].id, "u1"]]);
+globalThis.REPLY = null;
+console.log("ok one prompt, one reply");
 
 // E: a pane shows what was sent to its bot and what it said; an owner message not sent yet shows in every pane.
 const events = [

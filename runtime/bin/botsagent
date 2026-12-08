@@ -1030,9 +1030,8 @@ def reply(db, bot, room, session, marker):
 
 
 def write_persona(provider, bot):
-    """Claude reads CLAUDE.md (with @imports); other agents get one AGENTS.md with the rules, persona and memory inlined."""
-    if provider.persona == "CLAUDE.md":
-        return
+    """Each start writes the agent's file (CLAUDE.md, AGENTS.md, GEMINI.md) with the rules, persona and memory inlined.
+    Claude skipped an @../RULES.md import: a file outside the bot folder loads only after a one-time approval prompt."""
     home = bot_home(bot)
     part = lambda name: open(os.path.join(HOME, name) if name == "RULES.md" else os.path.join(home, name), encoding="utf-8").read().strip() \
         if os.path.exists(os.path.join(HOME, name) if name == "RULES.md" else os.path.join(home, name)) else ""

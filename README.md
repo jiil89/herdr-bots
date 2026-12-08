@@ -114,7 +114,7 @@ eleven; eight can run bots. The chat window offers the ones installed on your Ma
 
 | Piece | Where |
 |---|---|
-| Bot persona and memory | `~/.herdr-bots/<bot>/SOUL.md`, `MEMORY.md`; shared rules in `~/.herdr-bots/RULES.md`, all imported by the bot's `CLAUDE.md` (or written into `AGENTS.md`) |
+| Bot persona and memory | `~/.herdr-bots/<bot>/SOUL.md`, `MEMORY.md`; shared rules in `~/.herdr-bots/RULES.md`, all written into the bot's `CLAUDE.md` (`AGENTS.md`, `GEMINI.md`) at each start |
 | Bot session | an `hc` terminal named `bot-<bot>` with the label `herdr.bot=<bot>`, kept in a hidden tab |
 | 1:1 chat history | the agent's own session files (see [Agents](#agents)), read only through `botsagent` |
 | Bots, sessions index, rooms, room messages | `~/.herdr-bots/bots.db` (SQLite) through `botsdb`, which binds every value as a SQL parameter |

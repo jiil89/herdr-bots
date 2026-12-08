@@ -191,4 +191,15 @@ with tempfile.TemporaryDirectory() as top:
         ("a1", "조사 A", False, agent.iso_ms(ts), {"name": "Bash", "detail": "aws glue get-job"}),
         ("a2", "조사 B", True, agent.iso_ms(ts) + 5000, None)], got
     assert P["codex"].subagents(session) == []
+# Claude gets the rules inlined as well: an @../RULES.md import (outside the bot folder) needs approval and was skipped.
+with tempfile.TemporaryDirectory() as top:
+    agent.HOME = top
+    os.makedirs(os.path.join(top, "b1"))
+    for name, text in (("RULES.md", "rule one"), ("b1/SOUL.md", "soul"), ("b1/MEMORY.md", "mem")):
+        with open(os.path.join(top, name), "w", encoding="utf-8") as f:
+            f.write(text)
+    agent.write_persona(P["claude"], "b1")
+    with open(os.path.join(top, "b1", "CLAUDE.md"), encoding="utf-8") as f:
+        persona = f.read()
+    assert all(s in persona for s in ("rule one", "soul", "mem")) and "@" not in persona, persona
 print("all ok")

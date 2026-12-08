@@ -92,10 +92,16 @@ export function mentionsIn(text, members, self) {
   return found;
 }
 
-// Human message: the @mentioned bots, else the host (first member). Bot message: other @mentioned bots, except that mentioning
-// the bot that called you does not wake it (a reply back is notify-only, so two bots cannot wake each other forever).
+// The owner calling every bot: @all or @전체 (the room's mention chip), or 다들, 각자, 모두, 전원 anywhere in the message.
+const EVERYONE = /@(all|전체)(?![\w가-힣])|다들|각자|모두|전원/i;
+export const callsEveryone = (text) => EVERYONE.test(addressable(text));
+
+// Human message: every member when it calls everyone (each says quiet when it has nothing to add), else the @mentioned bots,
+// else the host (first member). Bot message: other @mentioned bots, except that mentioning the bot that called you does not
+// wake it (a reply back is notify-only, so two bots cannot wake each other forever).
 export function targetsOf(msg, members, msgs) {
   if (msg.from === "owner") {
+    if (callsEveryone(msg.text)) return [...members];
     const named = mentionsIn(msg.text, members, null);
     return named.length ? named : members.slice(0, 1);
   }
@@ -404,7 +410,11 @@ export default class Bots extends View {
       }
     }
     for (const [key, event] of sent) {
-      if (done.has(key) || !sessions[event.bot]) continue;
+      if (done.has(key)) continue;
+      // Stop ends what was sent before it: close it unanswered. Waiting on would post whatever lands later, such as the
+      // "No response requested." Claude Code writes after the interrupted turn when the session is resumed days later.
+      if (event.seq < stopSeq) { await appendRoom(room, { t: "done", id: event.id, bot: event.bot, silent: true }); continue; }
+      if (!sessions[event.bot]) continue;
       if (statusOf(event.bot, room) === "working") continue;
       const reply = await replyIn(event.bot, room, sessions[event.bot], event.id);
       if (!reply) continue;

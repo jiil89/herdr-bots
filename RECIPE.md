@@ -28,10 +28,13 @@ its terminal behind it.
   28px icon, name, time, "Copy", a tool chip "▸ N tool calls · names" that unfolds one line per call. A fenced code
   block gets a line above it with its language and its own Copy. Composer: auto-growing textarea (2–8 rows), send `↑`,
   stop `■` while working; typing `/` lists commands above it.
-- Room tab ("Room · <name>"): one `bot-room` pane with the title, member dots, "N bots", "+ Add bot". Bot bubbles in a 6%
+- Room tab ("Room · <name>"): one `bot-room` pane with the title, member dots, "N bots", "+ Add bot" and a "By bot |
+  Timeline" switch (kept). By bot: the host's pane on the left at full height, the others two to a row on the right
+  (rows grow with the members); each pane has the bot's icon, name in its color, status dot (working, idle, off) and what
+  it was sent and said in the room. Timeline: the whole room in one column. Bot bubbles in a 6%
   tint of the bot's color, name in that color, a 26px icon in a 2px ring. Hand-offs show as a pill "A → B · n/3"
   (rounds). Mentions in messages are links (`bot:<id>`) that open that bot's chat. Composer mention buttons are
-  outlined in the bot's color and insert a colored token at the end.
+  outlined in the bot's color and insert a colored token at the end; "@전체" (@all), in the accent color, calls every bot.
 - Status bar: CPU and memory of Herdr and everything under it, and Claude plan usage (5h, weekly, Fable bars and when the
   5-hour window resets) from ccstatusline's cache.
 - Colors: Okabe-Ito `#0072B2 #E69F00 #009E73 #CC79A7 #D55E00 #56B4E9` by bot id order.
@@ -57,13 +60,15 @@ its terminal behind it.
   agent's new-chat command (`/clear` for Claude Code).
 - Look around: on its schedule (`lookaround.json`) `herdr-bot look` asks the bot what needs you; its suggestions show
   above the composer with "Do it" (sent as your message) and "Dismiss".
-- Rooms: your message goes to `@mentioned` members, else the first member (host). Each member answers in a room-only
+- Rooms: your message goes to `@mentioned` members, to every member with `@all` / `@전체` or 다들, 각자, 모두, 전원 in it
+  (each says `quiet` when it has nothing to add), else the first member (host). Each member answers in a room-only
   session and wakes with what was said since its last reply as `<quoted_room_history>`. A reply's `@mentions` of other
   members are delivered next, up to 3 rounds and 10 bot replies per message (then a Continue card, up to 5 times). A bot
-  mentioning the bot that called it does not wake it. `quiet` stays silent; `@user` marks "needs you".
+  mentioning the bot that called it does not wake it. `quiet` (or a stock line such as "No response requested.") stays
+  silent; `@user` marks "needs you". The reply posted is all the text after the bot's last tool call in that turn.
 - Room tab: clicking a room opens its tab or shows it if open; renaming the room renames the tab; leaving closes it. Click
   the title to rename; the member panel shows the host, "Make host", "Remove" and model choices; "■ Stop" appears while
-  a member works.
+  a member works, and closes the requests sent before it unanswered.
 - Memory: a `UserPromptSubmit` hook adds `RULES.md` / `SOUL.md` / `MEMORY.md` changes to the next turn, reminds an
   unnamed 1:1 conversation to name itself and a session to give its scripts step names in your language; every 5 turns
   a background reflection edits the files through checks, with `botsmem history` / `undo` (also in the Memory window).

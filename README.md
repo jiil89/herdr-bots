@@ -22,8 +22,9 @@ knows (see [Agents](#agents)). Inspired by Orca Bots, built only from Herdr's mo
   read from the installed program, your skills and the enabled plugins'); Enter takes the first match.
 - **Rooms**: `+` creates a room at once and opens it with the bot picker; name it later by clicking its title or from
   the right-click menu, which also has "Leave room" (its history is kept). The member panel sets the host and removes
-  bots. Several bots in one chat. A message goes to the bots you `@mention` (or the first member, the room
-  owner). A bot that `@mentions` another bot hands the turn to it (limits below).
+  bots. Several bots in one chat, one pane each (or one timeline). A message goes to the bots you `@mention`, to all
+  of them with `@all` / `@전체` (or 다들, 각자, 모두, 전원 in it), else to the first member, the room owner. A bot that
+  `@mentions` another bot hands the turn to it (limits below).
 - **Self-updating persona and memory** (Claude Code bots): every turn, a Claude Code hook compares the bot's `SOUL.md` and `MEMORY.md`
   with what that session last saw and adds the change to the turn. Every 5 turns a background reflection proposes
   edits from the conversation; `botsmem` checks them (owner rules untouchable, at most 25% of memory lines removed per
@@ -31,7 +32,8 @@ knows (see [Agents](#agents)). Inspired by Orca Bots, built only from Herdr's mo
 - **Rooms that behave**: each member gets a room-only agent session (idle ones stop after 30 minutes), wakes with what
   was said since its last reply as quoted data, ignores `@names` inside code, quotes and history, and stops after 3
   rounds or 10 bot replies per message (Continue up to 5 times). A bot mentioning the bot that called it does not wake
-  it again. `@user` raises a "needs you" mark and a notification; rooms show unread counts and a Stop button.
+  it again. `@user` raises a "needs you" mark and a notification; rooms show unread counts and a Stop button, which also
+  closes what was sent before it (no late answer is posted).
 - **Direct messages between bots**: a bot runs `herdr-bot dm <bot> "<text>"`; the answer comes back as a notify-only
   reply, at most 4 hops per exchange.
 - **Schedules**: `herdr-bot schedule` registers a launchd job (Task Scheduler on Windows) that sends the bot a prompt at a set time.

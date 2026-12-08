@@ -170,4 +170,25 @@ assert agent.builtin_commands(text) == [
     {"name": "compact", "about": "Free up context"}, {"name": "cost", "about": "Show usage"}, {"name": "model", "about": "Set the model"},
     {"name": "rc", "about": "Control from your phone"}, {"name": "remote-control", "about": "Control from your phone"},
     {"name": "stats", "about": "Show usage"}, {"name": "usage", "about": "Show usage"}], agent.builtin_commands(text)
+# Agents the session started (subagents/): a running one with its latest tool call (Poll left out), a finished one without.
+with tempfile.TemporaryDirectory() as top:
+    session = os.path.join(top, "s1.jsonl")
+    open(session, "w").close()
+    os.makedirs(os.path.join(top, "s1", "subagents"))
+    def sub(id_, meta, lines):
+        with open(os.path.join(top, "s1", "subagents", f"agent-{id_}.meta.json"), "w", encoding="utf-8") as f:
+            json.dump(meta, f)
+        with open(os.path.join(top, "s1", "subagents", f"agent-{id_}.jsonl"), "w", encoding="utf-8") as f:
+            f.write("\n".join(json.dumps(x) for x in lines) + "\n")
+    sub("a1", {"description": "조사 A", "agentType": "general-purpose"}, [
+        {"type": "user", "timestamp": ts, "message": {"content": "go"}},
+        {"type": "assistant", "timestamp": ts, "message": {"content": [{"type": "tool_use", "name": "Bash", "input": {"command": "aws glue get-job"}}]}},
+        {"type": "assistant", "timestamp": ts, "message": {"content": [{"type": "tool_use", "name": "Poll", "input": {}}]}}])
+    sub("a2", {"description": "조사 B", "agentType": "general-purpose", "finished": True}, [
+        {"type": "user", "timestamp": "2026-11-25T10:00:05.000Z", "message": {"content": "go"}}])
+    got = P["claude"].subagents(session)
+    assert [(a["id"], a["title"], a["done"], a["at"], a["last"]) for a in got] == [
+        ("a1", "조사 A", False, agent.iso_ms(ts), {"name": "Bash", "detail": "aws glue get-job"}),
+        ("a2", "조사 B", True, agent.iso_ms(ts) + 5000, None)], got
+    assert P["codex"].subagents(session) == []
 print("all ok")

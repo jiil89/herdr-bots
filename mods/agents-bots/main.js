@@ -250,6 +250,26 @@ export default class Agents extends View {
       .child(this.status(t, { status: st }, compact));
   }
 
+  // One of them: a click shows the bot's chat, whose progress card lists them with what they do.
+  innerRow(t, g, bot, now) {
+    return h_flex()
+      .id(`inner-${bot}-${g.id}`)
+      .pl(39)
+      .pr(8)
+      .rounded(8)
+      .h(26)
+      .flex_none()
+      .gap(0)
+      .items_center()
+      .text_size(12.5)
+      .hover((s) => s.bg(t.hover))
+      .on_click(() => run(`bots.chat-${bot}`))
+      .child(div().self_start().mt(-4).w(9).h(17).mr(4).flex_none().border_l(1.5).border_color(t.input).border_b(1.5).rounded_bl(6))
+      .child(div().flex_1().truncate().text_color(t.muted).child(g.title))
+      .child(div().flex_none().mr(6).text_size(11).text_color(t.dim).child(duration(now - g.at)))
+      .child(this.status(t, { status: "working" }));
+  }
+
   // compact: a ! for blocked where a header already says "Needs you".
   status(t, a, compact = false) {
     const color = t[a.status] ?? t.dim;
@@ -296,7 +316,9 @@ export default class Agents extends View {
       const subs = collapsed ? [] : this.tree(all, a.address);
       const r = row(a, i, subs);
       if (this.folded.has(a.address)) return [r];
-      return [r, ...subs.map((s) => this.subRow(t, s, shown, byPriority))];
+      // A bot's agents that run inside its session (no terminal of their own): its chat shares the running ones.
+      const inner = collapsed || !bots.has(a.address) ? [] : shared(`bots.subagents.${bots.get(a.address)}`) ?? [];
+      return [r, ...subs.map((s) => this.subRow(t, s, shown, byPriority)), ...inner.map((g) => this.innerRow(t, g, bots.get(a.address), now))];
     };
 
     // The fold chevron; folded, the count too, colored by the most urgent one.

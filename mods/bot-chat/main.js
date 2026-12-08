@@ -3,7 +3,7 @@
 
 import { View, div, image, svg } from "gpui-kit";
 import { v_flex, h_flex, TextareaState, Textarea, ScrollHandle, TextView } from "gpui-base";
-import { props, agents, terminals, run, theme, exec, hc, home, checking, shared, closeOverlay, openOverlay, panes, watchFolder, readTextFile, appHome } from "herdr";
+import { props, agents, terminals, run, theme, exec, hc, home, checking, shared, setShared, closeOverlay, openOverlay, panes, watchFolder, readTextFile, appHome } from "herdr";
 
 const BIN = (h) => `${h}/.herdr-bots/bin/herdr-bot`;
 const BOTSDB = (h) => `${h}/.herdr-bots/bin/botsdb`;
@@ -56,7 +56,7 @@ const elapsed = (ms) => `${Math.floor(ms / 60000)}:${pad(Math.floor((ms % 60000)
 const took = (ms) => (ms < 60_000 ? tr(`${Math.max(1, Math.round(ms / 1000))}초`, `${Math.max(1, Math.round(ms / 1000))}s`) : elapsed(ms));
 const TOOL_LABELS = { Bash: ["명령", "Run"], PowerShell: ["명령", "Run"], Read: ["읽기", "Read"], Edit: ["수정", "Edit"], Write: ["쓰기", "Write"],
   NotebookEdit: ["수정", "Edit"], Grep: ["검색", "Search"], Glob: ["검색", "Search"], WebFetch: ["웹", "Web"], WebSearch: ["웹 검색", "Web search"],
-  Agent: ["에이전트", "Agent"], Task: ["에이전트", "Agent"], Skill: ["스킬", "Skill"] };
+  Agent: ["에이전트", "Agent"], Task: ["에이전트", "Agent"], Skill: ["스킬", "Skill"], REPL: ["스크립트", "Script"] };
 const toolLabel = (name) => (TOOL_LABELS[name] ? tr(...TOOL_LABELS[name]) : name);
 // The steps of the turn in progress. In Code Mode each script is a REPL call named by its description, and the tools it
 // calls are recorded after it, so they go under it. Without scripts there are no steps, only the tool calls.
@@ -197,6 +197,7 @@ export default class BotChat extends View {
     if (props()?.overlay && !checking()) closeOverlay(props().overlay);
     this.dir = null;           // the agent's session folder, from the first read
     this.messages = [];
+    this.agents = [];          // agents the bot started in its session (botsagent subagents), current conversation only
     // My messages that were sent but are not in the transcript yet; dropped once they appear.
     this.pending = [];
     this.view = null;          // the past session being viewed; null means the current conversation (newest transcript)
@@ -308,8 +309,8 @@ export default class BotChat extends View {
     cx.timer.every(2000, (cx) => cx.spawn(async (cx) => {
       this.rezoom();
       const status = this.status();
-      // Transcript changes already refresh; poll only while the bot works or every 30 s.
-      if (status === "working" || status === "blocked" || Date.now() - (this.loadedAt ?? 0) > 30_000) await this.refresh(cx, true);
+      // Transcript changes already refresh; poll only while the bot or an agent it started works, or every 30 s.
+      if (status === "working" || status === "blocked" || this.runningAgents().length || Date.now() - (this.loadedAt ?? 0) > 30_000) await this.refresh(cx, true);
       if (this.pendingRestart && this.status() !== "working") await this.applyModel(cx);
     }));
     cx.spawn(async (cx) => { await this.loadConfig(); cx.notify(); });
@@ -344,11 +345,16 @@ export default class BotChat extends View {
     if (r.code !== 0) return false;
     const read = JSON.parse(r.stdout);
     this.dir = read.dir;
+    // The bot's agents write their own files, so they are compared apart from the transcript's stamp.
+    const agents = this.view ? [] : read.agents ?? [];
+    const agentsChanged = JSON.stringify(agents) !== JSON.stringify(this.agents);
+    this.agents = agents;
+    this.shareAgents();
     const { stamp, born } = read;
     // After New chat, stay empty until a newer transcript shows up.
     const waitingNew = this.clearedAt && born < this.clearedAt - 2000;
     const key = waitingNew ? "new" : `${this.view}:${stamp}`;
-    if (!stamp || key === this.mtime) return false;
+    if (!stamp || key === this.mtime) return agentsChanged;
     this.mtime = key;
     this.chatTitle = waitingNew ? "" : read.title ?? "";
     if (!waitingNew) this.clearedAt = 0;
@@ -760,9 +766,20 @@ export default class BotChat extends View {
         .child(div().id("answer-in-terminal").flex_none().px(12).py(6).rounded(8).bg(t.solid).text_color(t.solid_foreground)
           .text_size(12.5).cursor_pointer().on_click(() => this.toTerminal()).child(tr("터미널에서 답하기", "Answer in terminal")))];
     }
-    if (status !== "working") return [];
     const now = Date.now();
     const lastUser = [...this.messages].reverse().find((m) => m.role === "user" && m.at);
+    // Agents the bot started (Claude Code subagents): the running ones, and with them the ones done since the last message
+    // sent. They can run on after the bot's turn ends; then the card stays with only them.
+    const running = this.runningAgents();
+    const agents = this.agents.filter((a) => running.includes(a) || (a.done && a.last_at >= (lastUser?.at.getTime() ?? now)));
+    const card = (head, rows) => v_flex().w_full().px(12).py(10).gap(5).rounded(12).bg(t.working + "10").border_1().border_color(t.working + "40")
+      .child(h_flex().gap(10).items_center().text_size(12.5).text_color(t.muted)
+        .child(h_flex().flex_none().gap(3).children([0, 1, 2].map((i) => div().size(6).rounded(3).bg(t.working).opacity(i === this.pulse ? 1 : 0.3))))
+        .child(div().min_w(0).truncate().child(head)))
+      .children(rows)
+      .when(agents.length > 0 && rows.length > 0, (el) => el.child(div().w_full().h(1).my(3).bg(t.border)))
+      .children(agents.map((a) => this.agentRow(a, t, now)));
+    if (status !== "working") return running.length ? [card(tr(`에이전트 ${running.length}개 실행 중`, `${running.length} agents running`), [])] : [];
     const workers = terminal ? terminals().filter((x) => x.parent === terminal.address && x.state === "live").length : 0;
     // The turn in progress: the tool calls since the bot started working, or, in a chat opened mid-turn, since the last message
     // sent. Not "the reply after the last message": until a message sent reaches the transcript that is the previous turn, and
@@ -773,15 +790,13 @@ export default class BotChat extends View {
     const count = steps.length ? tr(`${steps.length}단계째`, `step ${steps.length}`) : calls.length ? tr(`도구 ${calls.length}회`, `${calls.length} tool calls`) : "";
     // The agent's own status line (hc) can run ahead of the transcript; shown unless it repeats the current step.
     const doing = this.doing !== steps.at(-1)?.title ? this.doing : "";
-    const parts = [tr("작업 중", "Working"), lastUser ? elapsed(now - lastUser.at.getTime()) : "", count, doing, workers ? tr(`워커 ${workers}개 실행 중`, `${workers} workers running`) : ""];
-    const head = h_flex().gap(10).items_center().text_size(12.5).text_color(t.muted)
-      .child(h_flex().flex_none().gap(3).children([0, 1, 2].map((i) => div().size(6).rounded(3).bg(t.working).opacity(i === this.pulse ? 1 : 0.3))))
-      .child(div().min_w(0).truncate().child(parts.filter(Boolean).join(" · ")));
+    const parts = [tr("작업 중", "Working"), lastUser ? elapsed(now - lastUser.at.getTime()) : "", count, doing, workers ? tr(`워커 ${workers}개 실행 중`, `${workers} workers running`) : "",
+      running.length ? tr(`에이전트 ${running.length}개`, `${running.length} agents`) : ""];
+    const head = parts.filter(Boolean).join(" · ");
     // Before its first tool call (reading the request, thinking) the card stays, with that as its only row.
-    if (!calls.length) return [v_flex().w_full().px(12).py(10).gap(5).rounded(12).bg(t.working + "10").border_1().border_color(t.working + "40")
-      .child(head).child(h_flex().gap(8).items_center().text_size(12.5)
-        .child(div().flex_none().w(14).text_color(t.working).child("●"))
-        .child(div().flex_1().min_w(0).truncate().text_color(t.foreground).child(tr("요청을 읽고 생각하는 중", "Reading the request and thinking"))))];
+    if (!calls.length) return [card(head, [h_flex().gap(8).items_center().text_size(12.5)
+      .child(div().flex_none().w(14).text_color(t.working).child("●"))
+      .child(div().flex_1().min_w(0).truncate().text_color(t.foreground).child(tr("요청을 읽고 생각하는 중", "Reading the request and thinking")))])];
     // A finished item shows how long it took (until the next one started); the current one, how long it has run.
     const row = (item, next, sub) => h_flex().w_full().gap(8).items_center().text_size(sub || !steps.length ? 12 : 12.5).when(sub, (el) => el.pl(22))
       .child(div().flex_none().w(14).text_color(next ? t.done : t.working).child(next ? "✓" : "●"))
@@ -794,8 +809,32 @@ export default class BotChat extends View {
       const current = steps.at(-1).calls;
       current.slice(-3).forEach((c, i, shown) => rows.push(row(c, shown[i + 1], true)));
     } else calls.slice(-4).forEach((c, i, shown) => rows.push(row(c, shown[i + 1], false)));
-    return [v_flex().w_full().px(12).py(10).gap(5).rounded(12).bg(t.working + "10").border_1().border_color(t.working + "40")
-      .child(head).children(rows)];
+    return [card(head, rows)];
+  }
+
+  // An agent the bot started: its name and time, and for a running one its latest tool call.
+  agentRow(a, t, now) {
+    const last = a.last ? `${toolLabel(a.last.name)}${a.last.detail ? `  ${a.last.detail}` : ""}` : "";
+    return v_flex().w_full().gap(1)
+      .child(h_flex().w_full().gap(8).items_center().text_size(12.5)
+        .child(div().flex_none().w(14).text_color(a.done ? t.done : t.working).child(a.done ? "✓" : "●"))
+        .child(div().flex_none().w(56).truncate().text_color(t.muted).child(tr("에이전트", "Agent")))
+        .child(div().flex_1().min_w(0).truncate().text_color(t.foreground).child(a.title || a.kind))
+        .child(div().flex_none().text_color(t.dim).child(a.done ? took(a.last_at - a.at) : elapsed(now - a.at))))
+      .when(!a.done && Boolean(last), (el) => el.child(div().pl(78).text_size(11.5).text_color(t.dim).truncate().child(last)));
+  }
+
+  // Running: not marked finished, and the bot is on. ponytail: an agent whose session died is never marked finished, so one
+  // silent for 15 minutes is taken for gone (a longer single command would drop it from view; raise the limit if that shows).
+  runningAgents() {
+    return this.terminal() ? this.agents.filter((a) => !a.done && Date.now() - a.last_at < 15 * 60_000) : [];
+  }
+
+  // The running ones also show under the bot's row in the Agents list (agents-bots), which reads them from here.
+  shareAgents() {
+    if (this.view) return;
+    const key = `bots.subagents.${this.bot}`, running = this.runningAgents().map(({ id, title, at }) => ({ id, title, at }));
+    if (JSON.stringify(shared(key) ?? []) !== JSON.stringify(running)) setShared(key, running);
   }
 
   sessionList(t) {

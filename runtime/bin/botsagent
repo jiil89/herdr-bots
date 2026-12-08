@@ -5,7 +5,7 @@
   botsagent exec <bot> [session] [room] replace this process with the bot's agent (herdr-bot runs it inside an hc terminal)
   botsagent chat-session <bot>          the 1:1 session -> {"id", "file"} (room sessions excluded)
   botsagent sessions <bot>              the 1:1 sessions, newest first (latest 30)
-  botsagent transcript <bot> [session]  the session's messages -> {"stamp", "born", "title", "messages": [{id, role, text, tools, at}]}
+  botsagent transcript <bot> [session]  the session's messages -> {"stamp", "born", "title", "messages": [{id, role, text, tools, at}], "agents"}
   botsagent reply <bot> <room|-> <session|-> <marker>   the reply to the message carrying marker -> null | {"text"} | {"silent": true}
   botsagent last-reply <bot>            the last bot text of the 1:1 session
   botsagent commands <bot>              what the bot's agent runs when a message starts with / -> [{name, about}]
@@ -180,6 +180,29 @@ def tail_lines(path, n):
     return lines[-n:] if n else lines
 
 
+def last_tool(path, size=262144):
+    """The latest tool call in a transcript, read from its last bytes (an agent's can be megabytes): {name, detail} or None.
+    Poll only waits for a script; a script (REPL) is told by its description."""
+    try:
+        with open(path, "rb") as f:
+            f.seek(max(0, os.path.getsize(path) - size))
+            lines = f.read().decode("utf-8", "replace").splitlines()[1:]   # the first may be cut
+    except OSError:
+        return None
+    for line in reversed(lines):
+        try:
+            d = json.loads(line)
+        except ValueError:
+            continue
+        content = (d.get("message") or {}).get("content") if d.get("type") == "assistant" else None
+        for part in reversed(content if isinstance(content, list) else []):
+            if not isinstance(part, dict) or part.get("type") != "tool_use" or part.get("name") == "Poll":
+                continue
+            name, data = re.sub(r"^mcp__[^_]+(?:_[^_]+)*__", "", part.get("name", "")), part.get("input")
+            return {"name": name, "detail": one_line(data.get("description") or "") if name == "REPL" and isinstance(data, dict) else tool_detail(data)}
+    return None
+
+
 def records(path, n=TAIL):
     for line in tail_lines(path, n):
         try:
@@ -237,6 +260,9 @@ class Provider:
 
     def mtime(self, path):
         return os.path.getmtime(path)
+
+    def subagents(self, path):
+        return []
 
 
 DEFAULT = "default"   # model or effort left to the agent's own settings: no flag is passed
@@ -348,6 +374,32 @@ class Claude(Provider):
                 name = prefix + os.path.basename(os.path.dirname(path) if skill else path[:-3])
                 found.setdefault(name, {"name": name, "about": one_line(meta.get("description"), 160)})
         return sorted(found.values(), key=lambda c: c["name"])
+
+    def subagents(self, path):
+        """Agents the session started. Claude Code keeps each in <session>/subagents/agent-<id>.jsonl beside a .meta.json that
+        names it and is rewritten with "finished" once it ends (so its file times are not its start). The 10 last active,
+        oldest first -> [{id, title, kind, done, at, last_at, last}], times in ms; last is a running one's latest tool call."""
+        found = []
+        for meta in glob.glob(os.path.join(path[:-len(".jsonl")], "subagents", "agent-*.meta.json")):
+            log = meta[:-len(".meta.json")] + ".jsonl"
+            try:
+                found.append((os.path.getmtime(log), meta, log))
+            except OSError:
+                continue
+        result = []
+        for last_at, meta, log in sorted(found)[-10:]:
+            try:
+                with open(meta, encoding="utf-8") as f:
+                    info = json.load(f)
+                with open(log, encoding="utf-8", errors="replace") as f:
+                    at = iso_ms(json.loads(f.readline()).get("timestamp")) or int(last_at * 1000)
+            except (OSError, ValueError):
+                continue
+            done = bool(info.get("finished"))
+            result.append({"id": os.path.basename(log)[len("agent-"):-len(".jsonl")], "title": info.get("description") or "",
+                           "kind": info.get("agentType") or "", "done": done, "at": at, "last_at": int(last_at * 1000),
+                           "last": None if done else last_tool(log)})
+        return sorted(result, key=lambda a: a["at"])
 
     def session_files(self, home):
         folder = self.folder(home)
@@ -913,7 +965,8 @@ def transcript(db, bot, session):
         return {"stamp": "", "born": 0, "title": "", "messages": [], "dir": dir_}
     st = os.stat(real)
     return {"stamp": f"{path}:{provider.mtime(path)}:{st.st_size}", "born": int(getattr(st, "st_birthtime", st.st_ctime) * 1000),
-            "title": cached_title(db, provider, bot, sid, path)[0], "messages": provider.parse(path), "dir": dir_}
+            "title": cached_title(db, provider, bot, sid, path)[0], "messages": provider.parse(path), "dir": dir_,
+            "agents": [] if session else provider.subagents(real)}
 
 
 def answer_after(messages, marker):

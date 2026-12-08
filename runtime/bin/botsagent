@@ -142,10 +142,13 @@ class Turns:
             turn["final"] = final
         if tool:
             turn["tools"].append(tool)
+            turn["cut"] = len(turn["text"])   # where the text after the last tool call starts
 
     def messages(self):
         for m in self.out:
             if m["role"] == "assistant":
+                # An agent that marks no final answer (all but Codex): the text after the last tool call, all of it in a turn without tools.
+                m["final"] = m["final"] or m["text"][m.pop("cut", 0):].strip()
                 split_next(m)
         return [m for m in self.out if m["role"] == "user" or m["text"] or m["tools"]]
 
@@ -969,6 +972,11 @@ def transcript(db, bot, session):
             "agents": [] if session else provider.subagents(real)}
 
 
+# Nothing to say: "quiet" as the room asks, or a stock line for no reply. Claude Code itself writes "No response requested."
+# when it resumes a session whose last message got no answer (a turn interrupted by Stop, say).
+QUIET = re.compile(r"(조용|quiet|no response (requested|needed|necessary)|no reply needed|nothing (to add|further)|(할 말|답할 것) 없음)[.!。]?", re.I)
+
+
 def answer_after(messages, marker):
     """The reply to the user message carrying marker; None while there is none yet."""
     start = next((i for i in range(len(messages) - 1, -1, -1)
@@ -983,9 +991,9 @@ def answer_after(messages, marker):
     if not replies:
         return None
     last = replies[-1]
-    # The text after the last tool call is the reply; with no final mark, the last paragraph of the turn.
+    # The text after the last tool call is the reply (Turns marks it); a turn that ended on a tool call, the last paragraph.
     text = (last.get("final") or last["text"].split("\n\n")[-1] if last["text"] else "").strip()
-    if not text or re.fullmatch(r"(조용|quiet)[.!。]?", text, re.I):
+    if not text or QUIET.fullmatch(text):
         return {"silent": True}
     return {"text": text}
 

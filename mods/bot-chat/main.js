@@ -479,6 +479,9 @@ export default class BotChat extends View {
       .rounded(10).overflow_hidden().border_1().border_color(t.border).cursor_pointer()
       .on_click(() => openOverlay({ mod: "bot-image", kind: "dialog", width: 0.9, height: 0.9, props: { src: appRelative(path), path } }))
       .child(image(appRelative(path)).size(64))
+      // The number the agent will see (Image #n): pictures go after the text in this order.
+      .child(div().absolute().top(3).left(3).min_w(18).h(18).px(4).rounded(9).bg(t.background).text_size(11).text_color(t.foreground)
+        .flex().items_center().justify_center().child(String(i + 1)))
       .child(div().id(`att-x-${i}`).absolute().top(3).right(3).size(18).rounded(9).bg(t.background).text_size(11).text_color(t.foreground)
         .flex().items_center().justify_center().cursor_pointer().hover((s) => s.bg(t.hover))
         .on_click((_e, cx) => { cx.stop_propagation(); this.attachments.splice(i, 1); cx.notify(); }).child("×"))));

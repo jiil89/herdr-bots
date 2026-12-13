@@ -22,6 +22,9 @@ export default class BotImage extends View {
           close();
         }))
         .child(button("close", tr("닫기", "Close"), close)))
-      .child(div().id("picture").flex_1().min_h(0).cursor_pointer().on_click(close).child(image(src).size_full()));
+      // The picture is placed absolutely so its box is the area left under the header; in flow, a tall picture took its own
+      // height and ran past the bottom of the dialog.
+      .child(div().id("picture").flex_1().min_h(0).relative().cursor_pointer().on_click(close)
+        .child(image(src).absolute().top_0().left_0().size_full()));
   }
 }

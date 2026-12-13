@@ -1066,6 +1066,9 @@ def claude_settings(home, settings=os.path.expanduser("~/.claude/settings.json")
     for groups in (user.get("hooks") or {}).values():
         for group in groups:
             group["hooks"] = [h for h in group.get("hooks", []) if ".orca/agent-hooks" not in h.get("command", "").replace("\\", "/")]
+    # Agent view (/exit hands the session to a background daemon, the terminal then shows `claude agents`) takes the bot
+    # out of its hc terminal: chats and rooms type into the agents list and hc no longer sees Claude. Keep bots in front.
+    user["disableAgentView"] = True
     path = os.path.join(home, ".claude-settings.json")   # a file: Windows command lines mangle inline JSON quotes
     with open(path, "w", encoding="utf-8") as f:
         json.dump(user, f)

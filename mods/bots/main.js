@@ -654,8 +654,8 @@ export default class Bots extends View {
     const status = terminal ? agents().find((a) => a.address === terminal.address)?.status ?? "idle" : null;
     const STATUS = {
       blocked: { text: tr("응답 필요", "needs you"), color: t.blocked, dot: t.blocked },
-      working: { text: tr("작업 중", "working"), color: t.dim, dot: t.working },
-      done: { text: tr("완료", "done"), color: t.dim, dot: t.done },
+      working: { text: tr("작업 중", "working"), color: t.working, dot: t.working, strong: true },
+      done: { text: tr("완료", "done"), color: t.done, dot: t.done },
     };
     const shown = STATUS[status] ?? { text: this.opening.has(name) ? tr("띄우는 중…", "starting…") : this.looking.has(name) ? tr("둘러보는 중…", "looking around…") : this.schedules[name] ?? "", color: t.dim, dot: status ? t.idle : null };
     const open = this.upnext[name] ?? 0;
@@ -667,7 +667,7 @@ export default class Bots extends View {
       .child(div().flex_none().p(1).rounded(6).border_1().border_color(shared("bots.colors")?.[name] ?? t.border)
         .child(image(iconOf(name)).size(16).rounded(4)))
       .child(div().flex_none().max_w(110).truncate().text_color(terminal ? t.foreground : t.muted).child(titleOf(name)))
-      .child(div().flex_1().min_w(0).truncate().text_size(11.5).text_color(shown.color).child(shown.text))
+      .child(div().flex_1().min_w(0).truncate().text_size(11.5).text_color(shown.color).when(Boolean(shown.strong), (x) => x.font_medium()).child(shown.text))
       .when(open > 0, (el) => el.child(div().id(`upnext-${name}`).flex_none().px(6).rounded(8).bg(t.accent).text_size(11).text_color(t.accent_foreground)
         .tooltip(tr(`다음 할 일 ${open}개`, `${open} next steps`)).child(String(open))))
       .child(shown.dot

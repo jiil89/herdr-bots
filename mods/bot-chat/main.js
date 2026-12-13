@@ -463,15 +463,29 @@ export default class BotChat extends View {
       .child(div().text_size(11.5).text_color(this.pendingRestart || this.restarting || this.pickedModel ? t.working : t.dim).child(note));
   }
 
-  // Files for the agent travel as paths in the message text (pasted images, dropped files). A picture under the app folder
-  // waits above the input as a thumbnail (send adds its path); other files, and pictures image() cannot draw, go in the text.
-  attach(paths) {
-    const shown = paths.filter((p) => /\.(?:png|jpe?g|gif|webp|bmp)$/i.test(p) && appRelative(p));
-    this.attachments.push(...shown);
+  // Files for the agent travel as paths in the message text (pasted images, dropped files). A picture waits above the input
+  // as a thumbnail (send adds its path); one outside the app folder, which image() cannot draw, is copied in first and its
+  // copy is sent. Other files, and a picture the copy failed for, go in the text.
+  async attach(paths) {
+    const shown = [];
+    for (const p of paths.filter((p) => /\.(?:png|jpe?g|gif|webp|bmp)$/i.test(p))) {
+      const copy = appRelative(p) ? p : await this.copyIn(p);
+      if (copy) { shown.push(p); this.attachments.push(copy); }
+    }
     const files = paths.filter((p) => !shown.includes(p));
     if (!files.length) return;
     const text = this.input.value();
     this.input.set_value(`${text}${text && !/\s$/.test(text) ? " " : ""}${files.join(" ")} `);
+  }
+
+  // A dropped picture copied under the app folder, in a folder of its own (image() keeps the first picture it drew from a path).
+  async copyIn(path) {
+    const p = path.replace(/\\/g, "/"), name = p.split("/").pop();
+    const dir = `${appHome()}/${imageDir(this.bot)}/drop-${Date.now()}`;
+    const r = await (WIN()
+      ? exec("robocopy", [p.slice(0, -name.length - 1).replace(/\//g, "\\"), dir.replace(/\//g, "\\"), name, "/NJH", "/NJS", "/NP"])
+      : exec("/bin/mkdir", ["-p", dir]).then(() => exec("/bin/cp", [p, `${dir}/${name}`]))).catch(() => null);
+    return r && (WIN() ? r.code < 8 : r.code === 0) ? `${dir}/${name}` : null;
   }
 
   attachmentStrip(t) {
@@ -1004,7 +1018,7 @@ export default class BotChat extends View {
           .when(Boolean(this.error), (el) => el.child(div().text_size(11.5).text_color(t.blocked).child(this.error)))
           .when(matches.length > 0, (el) => el.child(this.commandPanel(t, matches)))
           .child(v_flex().w_full().px(14).pt(10).pb(10).gap(8).rounded(16).border_1().border_color(t.border).bg(t.surface)
-            .on_drop((event, cx) => { this.attach(event.paths ?? []); cx.notify(); })   // files dropped here: their paths
+            .on_drop((event, cx) => cx.spawn(async (cx) => { await this.attach(event.paths ?? []); cx.notify(); }))   // files dropped here: their paths
             .when(this.attachments.length > 0, (el) => el.child(this.attachmentStrip(t)))
             .child(Textarea.new(this.input))
             .child(h_flex().items_center().gap(8)

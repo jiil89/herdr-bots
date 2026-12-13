@@ -2,6 +2,7 @@
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, Editor, EditorState } from "gpui-base";
 import { spaces, panes, focused, exec, readTextFile, watchFolder, theme, settings, window, props, shared, home } from "herdr";
+import * as fs from "fs/promises";
 
 // The panels share data in one VM, but their host tasks belong to separate copies.
 const scans = globalThis[Symbol.for("herdr.repoStatus.v2")] ??= new Map();
@@ -77,7 +78,14 @@ async function directory(path, on) {
     const result = JSON.parse(r.stdout || "[]");
     return Array.isArray(result) ? result : [result];
   };
-  if (!on && window()?.platform === "windows" && !settings()?.wsl) return windowsDirectory();
+  if (!on && window()?.platform === "windows" && !settings()?.wsl) {
+    // herdr-bots: starting PowerShell takes about 2 s on this PC (measured 2026-12-14), so a folder opened that late.
+    // Read it in process; PowerShell only when that fails. Links count as what fs reports them.
+    try {
+      return (await fs.readdir(path, { withFileTypes: true })).filter((e) => e.name !== ".git").slice(0, PER_FOLDER + 1)
+        .map((e) => ({ name: e.name, dir: e.isDirectory() }));
+    } catch { return windowsDirectory(); }
+  }
   const script = 'n=0; for p in "$1"/* "$1"/.[!.]* "$1"/..?*; do [ -e "$p" ] || [ -L "$p" ] || continue; name=${p##*/}; [ "$name" = .git ] && continue; if [ -d "$p" ]; then kind=d; else kind=f; fi; printf "%s\\0%s\\0" "$kind" "$name"; n=$((n+1)); [ "$n" -gt 500 ] && break; done; test -d "$1"';
   let r;
   try { r = await exec("sh", ["-c", script, "files", path], { on }); }

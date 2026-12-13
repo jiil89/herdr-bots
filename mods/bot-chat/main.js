@@ -218,6 +218,7 @@ export default class BotChat extends View {
     this.asking = "";
     this.openTools = new Set();
     this.selGen = new Map();   // message id -> how many selections were copied from it (copySelection)
+    this.attachments = [];    // pictures pasted or dropped, shown above the input and sent as paths after the text
     this.imageCopies = new Map();   // message id + image path outside the app folder -> its copy's app-relative path (copyImages)
     this.scroll = ScrollHandle.new();
     // "Scroll to the end" runs once, after one layout, but replies keep laying out for a few frames (Markdown) and push the
@@ -462,10 +463,25 @@ export default class BotChat extends View {
       .child(div().text_size(11.5).text_color(this.pendingRestart || this.restarting || this.pickedModel ? t.working : t.dim).child(note));
   }
 
-  // Files for the agent travel as paths in the message text (pasted images, dropped files).
+  // Files for the agent travel as paths in the message text (pasted images, dropped files). A picture under the app folder
+  // waits above the input as a thumbnail (send adds its path); other files, and pictures image() cannot draw, go in the text.
   attach(paths) {
+    const shown = paths.filter((p) => /\.(?:png|jpe?g|gif|webp|bmp)$/i.test(p) && appRelative(p));
+    this.attachments.push(...shown);
+    const files = paths.filter((p) => !shown.includes(p));
+    if (!files.length) return;
     const text = this.input.value();
-    this.input.set_value(`${text}${text && !/\s$/.test(text) ? " " : ""}${paths.join(" ")} `);
+    this.input.set_value(`${text}${text && !/\s$/.test(text) ? " " : ""}${files.join(" ")} `);
+  }
+
+  attachmentStrip(t) {
+    return h_flex().flex_wrap().gap(8).children(this.attachments.map((path, i) => div().id(`att-${i}`).relative().size(64).flex_none()
+      .rounded(10).overflow_hidden().border_1().border_color(t.border).cursor_pointer()
+      .on_click(() => openOverlay({ mod: "bot-image", kind: "dialog", width: 0.9, height: 0.9, props: { src: appRelative(path), path } }))
+      .child(image(appRelative(path)).size(64))
+      .child(div().id(`att-x-${i}`).absolute().top(3).right(3).size(18).rounded(9).bg(t.background).text_size(11).text_color(t.foreground)
+        .flex().items_center().justify_center().cursor_pointer().hover((s) => s.bg(t.hover))
+        .on_click((_e, cx) => { cx.stop_propagation(); this.attachments.splice(i, 1); cx.notify(); }).child("×"))));
   }
 
   // A picture outside the app folder (an older paste, a dropped file) is copied in once to be drawn. fs.writeFile writes
@@ -528,7 +544,7 @@ export default class BotChat extends View {
 
   // Show a sent message as a bubble at once and scroll to it. hc send waits until input is quiet (about 3 s), so it runs in the background.
   send(cx) {
-    const text = this.input.value().trim();
+    const text = [this.input.value().trim(), ...this.attachments].filter(Boolean).join(" ");
     if (!text) return;
     // /model and /effort open the chat's own picker (the model chip) instead of the agent's: that one opens in the terminal,
     // and its choice is gone at the bot's next start, which uses the model saved for the bot.
@@ -541,6 +557,7 @@ export default class BotChat extends View {
     const message = { id: `pending-${Date.now()}`, role: "user", text, at: new Date(), pending: true };
     this.pending.push(message);
     this.input.set_value("");
+    this.attachments = [];
     this.error = "";
     this.scrollTo = "end";
     this.fastUntil = Date.now() + 60_000;
@@ -985,6 +1002,7 @@ export default class BotChat extends View {
           .when(matches.length > 0, (el) => el.child(this.commandPanel(t, matches)))
           .child(v_flex().w_full().px(14).pt(10).pb(10).gap(8).rounded(16).border_1().border_color(t.border).bg(t.surface)
             .on_drop((event, cx) => { this.attach(event.paths ?? []); cx.notify(); })   // files dropped here: their paths
+            .when(this.attachments.length > 0, (el) => el.child(this.attachmentStrip(t)))
             .child(Textarea.new(this.input))
             .child(h_flex().items_center().gap(8)
               .child(div().text_size(12).text_color(t.dim).child(working ? tr("작업 중에도 보내면 이 턴이 끝난 뒤 이어서 처리합니다", "Messages sent now run after this turn") : tr("Enter 보내기", "Enter to send")))

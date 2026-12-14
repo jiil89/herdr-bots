@@ -4,12 +4,14 @@
 // change after it is made.
 import { View, div, image } from "gpui-kit";
 import { v_flex, h_flex, Editor, EditorState, Scrollbar, v_virtual_list, TextView, ScrollHandle } from "gpui-base";
-import { props, shared, setShared, theme, settings, readTextFile, writeTextFile, exec, home, appHome, window } from "herdr";
+import { props, shared, setShared, theme, settings, readTextFile, writeTextFile, exec, home, appHome, window, run, closeOverlay } from "herdr";
 import * as fs from "fs/promises";
 import { parseDelimited } from "./csv.js";
 
 // What each view shows; files-bots/open.js writes it. This view adds dirty (unsaved changes) and keeps preview off then.
 const KEY = "fileView.views", views = () => shared(KEY) ?? {};
+// A request from the close dialog to save these views: { ids, at }. A view whose save fails sets saveFailed (a time).
+const SAVE = "fileView.save";
 const IMAGE = /\.(png|jpe?g|gif|webp|bmp|svg)$/i, TABLE = /\.(csv|tsv)$/i, MARKDOWN = /\.(md|markdown)$/i;
 // Same as the files mod.
 const LANG = { ts: "js", tsx: "js", mts: "js", cts: "js", jsx: "js", mjs: "js", toml: "yaml", jsonc: "json", svelte: "html", vue: "html" };
@@ -34,8 +36,11 @@ function table(text, file) {
 }
 
 export default class FileView extends View {
-  init() {
+  init(_props, cx) {
+    // Opened by a tab bar's × on a tab with unsaved changes: asks Save / Don't save / Cancel.
+    if (props()?.ask) { this.handle = cx.focus_handle(); this.handle.focus(); return; }
     this.id = props()?.id;
+    this.saveAsked = shared(SAVE)?.at ?? 0;
     this.shown = null;
     this.mdScroll = ScrollHandle.new();
     // A dirty mark kept from before a restart has no edits behind it any more.
@@ -120,6 +125,7 @@ export default class FileView extends View {
         if (this.table) this.table = table(text, v.file);
         this.changed(cx);
       } catch (e) {
+        this.mark({ saveFailed: Date.now() });
         if (this.shown !== key) return;
         if (/changed outside/i.test(String(e))) this.conflict = true;
         else this.saveNote = tr("저장하지 못했습니다: ", "Cannot save: ") + String(e).replace(/^Error: (`[^`]*`: )?/, "");
@@ -191,9 +197,57 @@ export default class FileView extends View {
           : tr(`${total.toLocaleString()}행`, `${total.toLocaleString()} rows`)));
   }
 
+  renderAsk(t, cx) {
+    const { tab, ids = [], names = [] } = props().ask, overlay = props().overlay;
+    const button = (id, label, solid, f) => h_flex().id(id).h(32).px(14).items_center().rounded(8).border_1().cursor_pointer()
+      .border_color(solid ? t.solid : t.input).bg(solid ? t.solid : t.raised).text_color(solid ? t.solid_foreground : t.foreground)
+      .hover((s) => s.opacity(0.88)).on_click(f).child(label);
+    const discard = () => {
+      const all = views();
+      setShared(KEY, Object.fromEntries(Object.entries(all).map(([id, v]) => [id, ids.includes(id) ? { ...v, dirty: false } : v])));
+      closeOverlay(overlay);
+      run("tab.close", { id: tab });
+    };
+    // The views save themselves (they hold the text); the tab closes once none of them is dirty.
+    const save = (cx) => {
+      const at = Date.now();
+      this.askNote = tr("저장 중…", "Saving…");
+      setShared(SAVE, { ids, at });
+      cx.spawn(async (cx) => {
+        for (let i = 0; i < 40; i++) {
+          await cx.sleep(250);
+          const all = views();
+          if (ids.every((id) => !all[id]?.dirty)) { closeOverlay(overlay); run("tab.close", { id: tab }); return; }
+          if (ids.some((id) => all[id]?.saveFailed >= at)) break;
+        }
+        this.askNote = tr("저장하지 못했습니다. 탭에서 안내를 확인하세요.", "Not saved. See the tab for why.");
+        cx.notify();
+      });
+      cx.notify();
+    };
+    return v_flex().id("ask").track_focus(this.handle).size_full().min_h(0).p(18).gap(12).rounded(8).bg(t.popover).text_size(13)
+      .on_key_down((e, cx) => {
+        if (e.key === "escape") closeOverlay(overlay);
+        else if (e.key === "enter") save(cx);
+        else return;
+        cx.stop_propagation();
+      })
+      .child(div().text_size(15).font_semibold().text_color(t.foreground).child(tr("저장하지 않은 변경이 있습니다", "Unsaved changes")))
+      .child(div().flex_1().min_h(0).text_color(t.muted).child(tr(`${names.join(", ")}의 변경을 저장하고 닫을까요?`, `Save changes to ${names.join(", ")} before closing?`)))
+      .when(Boolean(this.askNote), (el) => el.child(div().text_size(12.5).text_color(t.blocked).child(this.askNote ?? "")))
+      .child(h_flex().justify_end().gap(8).text_size(12)
+        .child(button("ask-cancel", tr("취소", "Cancel"), false, () => closeOverlay(overlay)))
+        .child(button("ask-discard", tr("저장하지 않고 닫기", "Close without saving"), false, discard))
+        .child(button("ask-save", tr("저장", "Save"), true, (_e, cx) => save(cx))));
+  }
+
   render(cx) {
-    const t = theme(), v = this.entry();
+    const t = theme();
+    if (props()?.ask) return this.renderAsk(t, cx);
+    const v = this.entry();
     this.load(v, cx);
+    const asked = shared(SAVE);
+    if (asked?.at > this.saveAsked) { this.saveAsked = asked.at; if (asked.ids?.includes(this.id)) this.save(cx); }
     const button = (id, label, f) => div().id(id).flex_none().px(10).py(3).rounded(6).cursor_pointer().text_color(t.muted)
       .hover((s) => s.bg(t.hover).text_color(t.foreground)).on_click(f).child(label);
     const toggle = (labels) => h_flex().flex_none().gap(2).p(2).rounded(8).bg(t.raised)

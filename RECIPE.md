@@ -84,7 +84,7 @@ its terminal behind it.
   `memory-<bot>`, `look-<bot>`, `relay`), `bot-chat`, `bot-room`, `bot-memory` (Memory window), `bot-image`
   (picture viewer), and modified copies of shipped mods: `desktop-toast` (from `toast`), `agents-bots` (from
   `agents`), `tabs-bots` (from `tabs`), `spaces-bots` (from `spaces`: avatar colors, dimmed idle spaces),
-  `workspace-status-bots` (from `workspace-status`). Icons reuse `mods/workspace-chrome/*.svg`; the lamb is
+  `workspace-status-bots` (from `workspace-status`), `pane-bots` (from `pane`: a bot chat's header in the pane header line). Icons reuse `mods/workspace-chrome/*.svg`; the lamb is
   `mods/bots/lamb.png`.
 - Herdr functions: `agents`, `terminals`, `panes`, `run` (`tab.new`, `pane.split`, `pane.zoom`, `pane.focus`,
   `pane.rename`, `tab.rename`, `pane.close`, `tab.close`, `terminal.peek`), `openOverlay` (bot menu, Memory window,

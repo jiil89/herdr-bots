@@ -194,6 +194,10 @@ export default class BotChat extends View {
     // A chat is a pane: in the bot's own tab beside its terminal (props.home, made by the Bots mod), or among other bots'
     // chats. A chat window left open by an older version (Herdr reopens kept windows) closes itself.
     this.home = Boolean(props()?.home);
+    // The pane header (pane-bots) draws this chat's header: it reads bots.chathead.<key> (publishHead) and sends the chips'
+    // clicks in bots.chatcmd.<key>. The key tells this bot's chat in its own tab from the one in the bots together tab.
+    this.key = `${this.bot}.${this.home ? "home" : "all"}`;
+    this.lastCmd = shared(`bots.chatcmd.${this.key}`)?.at ?? 0;
     if (props()?.overlay && !checking()) closeOverlay(props().overlay);
     this.dir = null;           // the agent's session folder, from the first read
     this.messages = [];
@@ -283,6 +287,11 @@ export default class BotChat extends View {
     this.upnext = [];
     this.acted = new Set();
     if (checking()) return;
+    cx.timer.every(200, (cx) => {
+      const cmd = shared(`bots.chatcmd.${this.key}`);
+      if (cmd?.at > this.lastCmd) { this.lastCmd = cmd.at; this.headCommand(cmd.cmd, cx); }
+      this.publishHead();
+    });
     cx.spawn(async (cx) => { this.starters = startersOf(await readTextFile(`${home()}/.herdr-bots/${this.bot}/SOUL.md`).catch(() => null)); cx.notify(); });
     // Look around suggestions (upnext.json in the bot folder, written by herdr-bot look): a small file, reread every 3 s.
     const readUpnext = async (cx) => {
@@ -655,6 +664,23 @@ export default class BotChat extends View {
     this.terminalPane = terminal;
   }
 
+  // A click on the pane header's model chip or Chats chip (pane-bots).
+  headCommand(cmd, cx) {
+    if (cmd === "model") this.showModel = !this.showModel;
+    if (cmd === "sessions") {
+      this.showSessions = !this.showSessions;
+      if (this.showSessions) cx.spawn(async (cx) => { await this.loadSessions(); cx.notify(); });
+    }
+    this.publishHead();
+    cx.notify();
+  }
+
+  // What the pane header shows for this chat; written only when it changed (setShared re-renders every mod).
+  publishHead() {
+    const key = `bots.chathead.${this.key}`, head = { model: this.modelLabel(), title: this.chatTitle ?? "", sessions: this.showSessions };
+    if (JSON.stringify(shared(key) ?? {}) !== JSON.stringify(head)) setShared(key, head);
+  }
+
   // The session list comes from botsagent, which keeps titles in the local database and rereads only sessions that changed.
   async loadSessions() {
     const r = await runBot(BOTSAGENT(home()), ["sessions", this.bot]);
@@ -949,7 +975,6 @@ export default class BotChat extends View {
     const status = this.status();
     const terminal = this.terminal();
     const working = status === "working";
-    const chip = (text) => div().px(10).py(2).rounded(999).border_1().border_color(t.border).text_size(12).text_color(t.muted).truncate().child(text);
     // scroll_to_item only reaches direct children of the scroll element, so each row gets its own centered wrapper.
     const line = (child, top = 11, bottom = 11) => h_flex().w_full().flex_none().justify_center().pt(top).pb(bottom)
       .child(v_flex().w_full().max_w(COLUMN).px(20).child(child));
@@ -982,29 +1007,8 @@ export default class BotChat extends View {
       .when(!filled, (el) => el.border_1().border_color(t.border).text_color(t.foreground).hover((s) => s.bg(t.hover)))
       .child(icon);
     // min_w(0) + overflow_hidden: a wide table or code line must not widen this chat's pane and squeeze the ones beside it.
+    // The chat's header (bot, model, conversation name, Chats / Memory / Terminal) is drawn by the pane header (pane-bots).
     return v_flex().id("chat-root").size_full().min_w(0).min_h(0).overflow_hidden().bg(t.background).text_size(14)
-      .child(h_flex().h(52).flex_none().px(22).gap(10).items_center().border_b_1().border_color(t.border)
-        .child(div().relative().size(24).flex_none()
-          .child(image(shared("bots.icons")?.[this.bot] || LAMB).size(24).rounded(6))
-          .child(div().absolute().right(-2).bottom(-2).size(9).rounded(5).border_2().border_color(t.background).bg(status ? t[status] : t.dim)))
-        .child(div().min_w(64).flex_shrink_0().max_w(160).truncate().font_semibold().text_color(t.foreground).child(this.title()))   // the name keeps its room; the chips give way
-        .child(div().id("model-chip").min_w(0).cursor_pointer()
-          .on_click((_e, cx) => { this.showModel = !this.showModel; cx.notify(); })
-          .child(chip(`${this.modelLabel() || tr("모델", "Model")} ▾`)))
-        // The conversation's name (set by the bot with herdr-bot rename, else its first message); it gives way first.
-        .child(div().id("chat-title").flex_1().min_w(0).truncate().text_size(12.5).text_color(t.dim)
-          .when(Boolean(this.chatTitle), (el) => el.tooltip(this.chatTitle)).child(this.chatTitle ?? ""))
-        .child(div().id("sessions").cursor_pointer()
-          .on_click((_e, cx) => {
-            this.showSessions = !this.showSessions;
-            if (this.showSessions) cx.spawn(async (cx) => { await this.loadSessions(); cx.notify(); });
-            cx.notify();
-          })
-          .child(chip(this.showSessions ? tr("대화 닫기", "Close chats") : tr("대화", "Chats"))))
-        .child(div().id("memory").cursor_pointer()
-          .on_click(() => run(`bots.memory-${this.bot}`)).child(chip(tr("기억", "Memory"))))
-        .when(Boolean(terminal), (el) => el.child(div().id("to-terminal").cursor_pointer()
-          .on_click(() => this.toTerminal()).child(chip(tr("터미널", "Terminal"))))))
       .when(this.showModel, (body) => body.child(this.modelPanel(t)))
       .when(this.showSessions, (body) => body.child(this.sessionList(t)))
       .when(!this.showSessions, (body) => body.child(v_flex().id("chat").flex_1().min_h(0).overflow_y_scrollbar().track_scroll(this.scroll)

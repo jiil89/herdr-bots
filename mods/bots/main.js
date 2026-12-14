@@ -155,6 +155,8 @@ export const openMemory =(bot) => openOverlay({ kind: "window", mod: "bot-memory
 
 async function saveTitle(id, title) {
   await botsdb("set-title", id, title);
+  // Ovis (phone) shows these labels instead of the terminal name bot-<id>.
+  hc(["label", `bot-${id}`, `ovis.tab=${title || id}`, `ovis.pane=${title || id}`]).catch(() => {});
   setShared("bots.titles", { ...(shared("bots.titles") ?? {}), [id]: title || id });
 }
 const pad = (n) => String(n).padStart(2, "0");

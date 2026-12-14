@@ -176,7 +176,16 @@ def run_agent(term, labels, home, *agent_args):
 # started only by the chat's New chat button; past conversations are continued from the chat's list.
 def start(name, home, term, session=None):
     if not live(term):
-        run_agent(term, [f"herdr.bot={name}"], home, name, *([session] if session else []))
+        run_agent(term, [f"herdr.bot={name}", *ovis_labels(name)], home, name, *([session] if session else []))
+
+
+# Ovis (phone) names a terminal by ovis.tab (tab bar) and ovis.pane (agent list), else by its name bot-<id>.
+def ovis_labels(name):
+    try:
+        title = next((b["title"] for b in json.loads(run(tool("botsdb", "bots")).stdout) if b["id"] == name), name)
+    except (ValueError, KeyError, TypeError):
+        title = name
+    return [f"ovis.tab={title}", f"ovis.pane={title}"]
     keep_hidden(term)
 
 

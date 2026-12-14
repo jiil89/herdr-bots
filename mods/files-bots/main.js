@@ -3,6 +3,7 @@ import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, Editor, EditorState } from "gpui-base";
 import { spaces, panes, focused, exec, readTextFile, watchFolder, theme, settings, window, props, shared, home } from "herdr";
 import * as fs from "fs/promises";
+import { openFile, viewRoot } from "./open.js";
 
 // The panels share data in one VM, but their host tasks belong to separate copies.
 const scans = globalThis[Symbol.for("herdr.repoStatus.v2")] ??= new Map();
@@ -52,7 +53,7 @@ function location() {
   const space = spaces().find(s => s.active), f = focused();
   const pane = f?.pane ? panes().find(p => p.pane === f.pane) : null;
   const on = f?.pane === null ? (f.terminal?.includes("/") ? f.terminal.split("/")[0] : null) : space?.machine ?? null;
-  return { cwd: botFolder(pane) || pane?.cwd || f?.cwd || space?.folder, on, space: space?.id };
+  return { cwd: viewRoot(f?.pane, pane, space?.id) || botFolder(pane) || pane?.cwd || f?.cwd || space?.folder, on, space: space?.id };
 }
 // herdr-bots: a bot's chat pane (bot-chat) has no folder of its own, so show its bot's folder. The bot is in the tab id of its
 // own tab (tb-bot-<bot>); in the "bots together" tab the pane is named after the bot's display name (shared("bots.titles")).
@@ -272,7 +273,8 @@ export default class Files extends View {
       if (out.length >= TOTAL) break;
       const path = prefix ? `${prefix}/${entry.name}` : entry.name, open = this.folders.has(path), mark = this.marks[under(this.root, path)];
       out.push(h_flex().id(`file-${path}`).h(28).flex_none().pl(8 + depth * 18).pr(8).gap(7).items_center().rounded(7).cursor_pointer().hover(s => s.bg(t.hover))
-        .on_click((_e, cx) => entry.dir ? this.toggle(path, cx) : this.show(path, cx))
+        // herdr-bots: a file opens in a tab (the file-view mod), a double click keeps that tab.
+        .on_click((e, cx) => entry.dir ? this.toggle(path, cx) : openFile(under(this.root, path), { on: this.on, root: this.root, pin: e.click_count > 1 }, cx))
         .child(entry.dir ? svg(`mods/files/chevron-${open ? "down" : "right"}.svg`).size(12).flex_none().text_color(t.dim) : div().w(12).flex_none())
         .child(svg(`mods/files/${entry.dir ? "folder" : "file"}.svg`).size(14).flex_none().text_color(t.muted))
         .child(div().flex_1().min_w(0).truncate().child(entry.name))

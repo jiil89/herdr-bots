@@ -28,6 +28,14 @@ function label(tab, lead) {
   return (tab.name === prog || !tab.named) && telling ? live : base;
 }
 
+// herdr-bots: a tab with a file view holding unsaved changes asks first (Save / Don't save / Cancel, the file-view mod's dialog).
+function closeTab(id) {
+  const unsaved = Object.entries(shared("fileView.views") ?? {}).filter(([, v]) => v?.dirty && v.tab === id);
+  if (!unsaved.length) return run("tab.close", { id });
+  openOverlay({ mod: "file-view", kind: "dialog", width: 460, height: 190,
+    props: { ask: { tab: id, ids: unsaved.map(([k]) => k), names: unsaved.map(([, v]) => String(v.file).split(/[\\/]/).pop()) } } });
+}
+
 const elapsed = (ms) => { const s = Math.floor(ms / 1000); return s < 3600 ? `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}` : `${Math.floor(s / 3600)}h ${Math.floor((s % 3600) / 60)}m`; };
 
 export default class Tabs extends View {
@@ -107,6 +115,10 @@ export default class Tabs extends View {
     const now = Date.now(), working = new Set(spaces().flatMap((s) => s.tabs).filter((x) => x.status === "working").map((x) => x.id));
     for (const id of this.workSince.keys()) if (!working.has(id)) this.workSince.delete(id);
     for (const id of working) if (!this.workSince.has(id)) this.workSince.set(id, now);
+    // herdr-bots: a file-view preview tab (the next file opened from Files replaces it) has its name in italics, one with
+    // unsaved changes a dot before it.
+    const previews = new Set(Object.values(shared("fileView.views") ?? {}).filter((v) => v?.preview && v.tab).map((v) => v.tab));
+    const dirty = new Set(Object.values(shared("fileView.views") ?? {}).filter((v) => v?.dirty && v.tab).map((v) => v.tab));
     const active = shown.findIndex(tab => tab.active);
     const selected = shown[active]?.id;
     if (selected !== this.selected || active !== this.selectedIndex) {
@@ -134,11 +146,11 @@ export default class Tabs extends View {
         })
         .on_mouse_down("right", (_e, cx) => { cx.stop_propagation(); openOverlay({ mod: "menu", kind: "popup", width: 200, props: { tab: "tab", target: { id: c.id, space: space.id } } }); })
         .when(Boolean(program?.icon), el => el.child(program.tint ? svg(program.icon).size(14).text_color(t.muted) : image(program.icon).size(14)))
-        .child(div().max_w(170).truncate().child(c.zoomed ? `${name} Z` : name))
+        .child(div().max_w(170).truncate().when(previews.has(c.id), el => el.italic()).child(`${dirty.has(c.id) ? "● " : ""}${c.zoomed ? `${name} Z` : name}`))
         .when(c.status === "working", el => el.child(svg("mods/workspace-chrome/spinner.svg").size(12).flex_none().text_color(t.working).spin(900))
           .child(div().flex_none().text_size(11.5).text_color(t.muted).child(elapsed(now - (this.workSince.get(c.id) ?? now)))))
         .when(c.status === "blocked" || c.status === "done", el => el.child(div().size(6).rounded(3).bg(t[c.status])))
-        .when(c.active && !together.has(c.id), el => el.child(div().id(`close-${c.id}`).text_color(t.dim).on_mouse_down("left", stop).on_click((_e, cx) => { cx.stop_propagation(); run("tab.close", { id: c.id }); }).child(svg("mods/pane/close.svg").size(12))));
+        .when(c.active && !together.has(c.id), el => el.child(div().id(`close-${c.id}`).text_color(t.dim).on_mouse_down("left", stop).on_click((_e, cx) => { cx.stop_propagation(); closeTab(c.id); }).child(svg("mods/pane/close.svg").size(12))));
     };
     const root = layout(), sidebar = find(root, "sidebar"), w = window();
     // Old saved rails and a dragged-narrow sidebar can be smaller than the window buttons.

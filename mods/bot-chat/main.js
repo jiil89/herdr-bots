@@ -260,7 +260,7 @@ export default class BotChat extends View {
     });
     // The owner knows a bot by the name they gave it, never by its id.
     this.input = TextareaState.new({ placeholder: tr(`${this.title()} 에게 메시지 보내기 (Shift+Enter 줄바꿈)`, `Message ${this.title()} (Shift+Enter for a new line)`) });
-    this.input.set_auto_grow(2, 8);
+    this.input.set_auto_grow(1, 8);   // one line until the text needs more: several chats side by side keep their space
     // Typing / lists the agent's commands (commandPanel): Enter takes the first one, and sends once the input is a whole message.
     this.commands = [];
     this.input.on("change", (_e, cx) => cx.notify());
@@ -1017,13 +1017,11 @@ export default class BotChat extends View {
           .when(this.upnext.length > 0, (el) => el.child(this.upnextPanel(t)))
           .when(Boolean(this.error), (el) => el.child(div().text_size(11.5).text_color(t.blocked).child(this.error)))
           .when(matches.length > 0, (el) => el.child(this.commandPanel(t, matches)))
-          .child(v_flex().w_full().px(14).pt(10).pb(10).gap(8).rounded(16).border_1().border_color(t.border).bg(t.surface)
+          .child(v_flex().w_full().px(14).py(8).gap(8).rounded(16).border_1().border_color(t.border).bg(t.surface)
             .on_drop((event, cx) => cx.spawn(async (cx) => { await this.attach(event.paths ?? []); cx.notify(); }))   // files dropped here: their paths
             .when(this.attachments.length > 0, (el) => el.child(this.attachmentStrip(t)))
-            .child(Textarea.new(this.input))
             .child(h_flex().items_center().gap(8)
-              .child(div().text_size(12).text_color(t.dim).child(working ? tr("작업 중에도 보내면 이 턴이 끝난 뒤 이어서 처리합니다", "Messages sent now run after this turn") : tr("Enter 보내기", "Enter to send")))
-              .child(div().flex_1())
+              .child(div().flex_1().min_w(0).child(Textarea.new(this.input)))
               .when(working, (el) => el.child(round("stop", div().size(10).rounded(2).bg(t.foreground), () => this.stop(), false)))
               .child(round("send", "↑", (_e, cx) => this.send(cx), true)))))));
   }

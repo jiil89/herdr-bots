@@ -135,12 +135,14 @@ export default class Pane extends View {
       .on_hover((hovered, cx) => { this.hovered = hovered; cx.notify(); })
       .on_click(() => run("pane.focus", { pane }));
     const head = chat ? this.chatHead(t, p, chat, root) : this.terminalHead(t, p, root);
+    // The split, zoom and close buttons show while the pointer is on the header. A chat's header keeps their room while they
+    // are hidden (invisible), so Chats / Memory / Terminal stay where they are.
     return head
-      .when(this.hovered, el => el
+      .when(this.hovered || Boolean(chat), el => el.child(h_flex().flex_none().gap(chat ? 6 : 8).when(!this.hovered, (x) => x.invisible())
         .child(this.button(t, `ph-r-${pane}`, "split-right", "pane.split", { direction: "right", pane }))
         .child(this.button(t, `ph-d-${pane}`, "split-down", "pane.split", { direction: "down", pane }))
         .child(this.button(t, `ph-z-${pane}`, p.zoomed ? "unzoom" : "zoom", "pane.zoom", { pane }))
-        .child(this.button(t, `ph-x-${pane}`, "close", "pane.close", { pane })));
+        .child(this.button(t, `ph-x-${pane}`, "close", "pane.close", { pane }))));
   }
 
   terminalHead(t, p, el) {

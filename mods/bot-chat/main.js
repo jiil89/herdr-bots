@@ -114,6 +114,47 @@ function hardBreaks(md) {
   }).join("\n");
 }
 
+// A drag in a Markdown table copies cells rather than the lines TextView gives (s.text): inside one cell, the selected text
+// of that cell; over several, every cell of the rectangle from the first cell to the last, a row per line and a tab between
+// cells, as a spreadsheet pastes them. `range` is the selection's place in `md`, the very source the view drew (after
+// hardBreaks and linkPaths). Null when the selection is not all in one table: the caller copies s.text.
+function tableCopy(md, range) {
+  if (!range || range.end <= range.start) return null;
+  const lines = md.split("\n"), starts = [];
+  lines.reduce((at, line) => (starts.push(at), at + line.length + 1), 0);
+  // A row's cells lie between its unescaped pipes; the pipes at either end are optional. Offsets are into md.
+  const cellsOf = (n) => {
+    const line = lines[n], pipes = [...line.matchAll(/(?<!\\)\|/g)].map((x) => x.index), bounds = [-1, ...pipes, line.length];
+    if (!line.slice(0, pipes[0]).trim()) bounds.shift();
+    if (!line.slice(pipes.at(-1) + 1).trim()) bounds.pop();
+    return bounds.slice(1).map((b, i) => ({ from: starts[n] + bounds[i] + 1, to: starts[n] + b }));
+  };
+  // A cell's text without its markup: links (linkPaths makes them) keep their text, ** and ` go, \| is a pipe.
+  const clean = (s) => s.replace(/\[([^\]]*)\]\((?:<[^>]*>|[^)]*)\)/g, "$1").replace(/(?<!\\)\*\*|`/g, "").replace(/\\\|/g, "|").trim();
+  const DELIM = /^\s*\|?\s*:?-+:?\s*(\|\s*:?-+:?\s*)*\|?\s*$/;
+  for (let i = 0; i + 1 < lines.length; i++) {
+    if (!lines[i].includes("|") || !lines[i + 1].includes("|") || !DELIM.test(lines[i + 1]) || cellsOf(i).length !== cellsOf(i + 1).length) continue;
+    let end = i + 2;
+    while (end < lines.length && lines[end].includes("|") && lines[end].trim()) end++;
+    if (range.start < starts[i] || range.end > starts[end - 1] + lines[end - 1].length + 1) { i = end - 1; continue; }
+    const rows = [i, ...Array.from({ length: end - i - 2 }, (_, k) => i + 2 + k)];
+    // The row and cell of a position; a position past the last cell goes with the last.
+    const place = (pos, inCell) => {
+      const r = rows.filter((n) => starts[n] <= pos).length - 1, cells = cellsOf(rows[r]), c = cells.findIndex((cell) => inCell(cell, pos));
+      return [r, c < 0 ? cells.length - 1 : c];
+    };
+    // The first character's cell (a pipe goes with the cell after it) and the last character's (with the cell before it).
+    const [r1, c1] = place(range.start, (cell, x) => x < cell.to), [r2, c2] = place(range.end - 1, (cell, x) => x <= cell.to);
+    if (r1 === r2 && c1 === c2) {
+      const cell = cellsOf(rows[r1])[c1];
+      return clean(md.slice(Math.max(range.start, cell.from), Math.min(range.end, cell.to)));
+    }
+    const lo = Math.min(c1, c2), hi = Math.max(c1, c2);
+    return rows.slice(r1, r2 + 1).map((n) => cellsOf(n).slice(lo, hi + 1).map((cell) => clean(md.slice(cell.from, cell.to))).join("\t")).join("\n");
+  }
+  return null;
+}
+
 // An absolute path in inline code in a reply becomes a link (file:///…) that openLink opens, so the owner need not go find it.
 const PATH = /^(?:[A-Za-z]:[\\/]|~[\\/]|\/(?:Users|home|tmp|var|opt|private)\/)[^`]*$/;
 const linkPaths = (md) => md.replace(/(?<!`)`([^`\n]+)`(?!`)/g, (all, p) => (PATH.test(p.trim())
@@ -612,9 +653,10 @@ export default class BotChat extends View {
 
   // A message view never holds the keyboard, so Ctrl+C cannot reach its selection: copy it when the drag ends, as a terminal
   // does. A TextView also starts no new selection while it holds one, so the view is redrawn fresh (a new id) after each copy.
-  copySelection(m, s, cx) {
+  // In a table it copies cells (tableCopy): `md` is the source the view drew, false for a code block.
+  copySelection(m, s, cx, md) {
     if (!s?.text) return;
-    cx.write_to_clipboard(s.text);
+    cx.write_to_clipboard((md && tableCopy(md, s.range)) || s.text);
     this.selGen.set(m.id, (this.selGen.get(m.id) ?? 0) + 1);
     this.copied = m.id;
     cx.notify();
@@ -748,9 +790,10 @@ export default class BotChat extends View {
     // A message waiting to be read back shows its own image paths as pictures too.
     const images = m.images ?? (m.pending ? m.text.match(IMAGE_PATH) ?? [] : []);
     const text = m.pending && images.length ? withoutImages(m.text) : m.text;
+    const md = text && hardBreaks(text);
     return v_flex().w_full().items_end().gap(4)
       .when(Boolean(text), (el) => el.child(div().max_w("80%").px(14).py(10).rounded(18).bg(t.selected).text_color(t.foreground).when(m.pending, (el) => el.opacity(0.7))
-        .child(TextView.markdown(`m-${m.id}-${this.selGen.get(m.id) ?? 0}`, hardBreaks(text)).selectable(true).on_selection_change((s, cx) => this.copySelection(m, s, cx)))))
+        .child(TextView.markdown(`m-${m.id}-${this.selGen.get(m.id) ?? 0}`, md).selectable(true).on_selection_change((s, cx) => this.copySelection(m, s, cx, md)))))
       // What a / command printed (the agent shows it in the terminal only).
       .when(Boolean(m.output), (el) => el.child(div().max_w("80%").px(12).py(8).rounded(10).border_1().border_color(t.border).text_size(12.5).text_color(t.muted)
         .child(TextView.markdown(`o-${m.id}`, hardBreaks(m.output)))))
@@ -799,8 +842,9 @@ export default class BotChat extends View {
             .child(div().flex_none().text_color(t.muted).child(d.name))
             .child(div().min_w(0).truncate().text_color(t.dim).child(d.detail))))))
         .when(Boolean(m.text), (el) => el.child(v_flex().gap(8).text_color(t.foreground).children((m.parts ??= splitFences(m.text)).map((p, i) => {
-          const view = TextView.markdown(`m-${m.id}-${i}-${this.selGen.get(m.id) ?? 0}`, p.code === undefined ? linkPaths(hardBreaks(p.md)) : p.md)
-            .selectable(true).on_selection_change((s, cx) => this.copySelection(m, s, cx)).on_link_click((url) => openLink(url));
+          const md = p.code === undefined ? linkPaths(hardBreaks(p.md)) : p.md;
+          const view = TextView.markdown(`m-${m.id}-${i}-${this.selGen.get(m.id) ?? 0}`, md)
+            .selectable(true).on_selection_change((s, cx) => this.copySelection(m, s, cx, p.code === undefined && md)).on_link_click((url) => openLink(url));
           if (p.code === undefined) return div().child(view);
           // A code block copies its code alone (without the fence) from the button at the right of the line above it, where it
           // covers neither the language nor a long line of code.

@@ -3,7 +3,7 @@
 
 import { View, div, image, svg } from "gpui-kit";
 import { v_flex, h_flex, TextareaState, Textarea, ScrollHandle, TextView } from "gpui-base";
-import { props, agents, terminals, run, theme, exec, hc, home, checking, shared, setShared, closeOverlay, openOverlay, panes, watchFolder, readTextFile, appHome } from "herdr";
+import { props, agents, terminals, run, theme, exec, hc, home, checking, shared, setShared, closeOverlay, openOverlay, panes, watchFolder, readTextFile, appHome, settings } from "herdr";
 
 const BIN = (h) => `${h}/.herdr-bots/bin/herdr-bot`;
 const BOTSDB = (h) => `${h}/.herdr-bots/bin/botsdb`;
@@ -114,45 +114,83 @@ function hardBreaks(md) {
   }).join("\n");
 }
 
-// A drag in a Markdown table copies cells rather than the lines TextView gives (s.text): inside one cell, the selected text
-// of that cell; over several, every cell of the rectangle from the first cell to the last, a row per line and a tab between
-// cells, as a spreadsheet pastes them. `range` is the selection's place in `md`, the very source the view drew (after
-// hardBreaks and linkPaths). Null when the selection is not all in one table: the caller copies s.text.
-function tableCopy(md, range) {
-  if (!range || range.end <= range.start) return null;
-  const lines = md.split("\n"), starts = [];
-  lines.reduce((at, line) => (starts.push(at), at + line.length + 1), 0);
-  // A row's cells lie between its unescaped pipes; the pipes at either end are optional. Offsets are into md.
-  const cellsOf = (n) => {
-    const line = lines[n], pipes = [...line.matchAll(/(?<!\\)\|/g)].map((x) => x.index), bounds = [-1, ...pipes, line.length];
-    if (!line.slice(0, pipes[0]).trim()) bounds.shift();
-    if (!line.slice(pipes.at(-1) + 1).trim()) bounds.pop();
-    return bounds.slice(1).map((b, i) => ({ from: starts[n] + bounds[i] + 1, to: starts[n] + b }));
-  };
-  // A cell's text without its markup: links (linkPaths makes them) keep their text, ** and ` go, \| is a pipe.
-  const clean = (s) => s.replace(/\[([^\]]*)\]\((?:<[^>]*>|[^)]*)\)/g, "$1").replace(/(?<!\\)\*\*|`/g, "").replace(/\\\|/g, "|").trim();
-  const DELIM = /^\s*\|?\s*:?-+:?\s*(\|\s*:?-+:?\s*)*\|?\s*$/;
-  for (let i = 0; i + 1 < lines.length; i++) {
-    if (!lines[i].includes("|") || !lines[i + 1].includes("|") || !DELIM.test(lines[i + 1]) || cellsOf(i).length !== cellsOf(i + 1).length) continue;
-    let end = i + 2;
-    while (end < lines.length && lines[end].includes("|") && lines[end].trim()) end++;
-    if (range.start < starts[i] || range.end > starts[end - 1] + lines[end - 1].length + 1) { i = end - 1; continue; }
-    const rows = [i, ...Array.from({ length: end - i - 2 }, (_, k) => i + 2 + k)];
-    // The row and cell of a position; a position past the last cell goes with the last.
-    const place = (pos, inCell) => {
-      const r = rows.filter((n) => starts[n] <= pos).length - 1, cells = cellsOf(rows[r]), c = cells.findIndex((cell) => inCell(cell, pos));
-      return [r, c < 0 ? cells.length - 1 : c];
-    };
-    // The first character's cell (a pipe goes with the cell after it) and the last character's (with the cell before it).
-    const [r1, c1] = place(range.start, (cell, x) => x < cell.to), [r2, c2] = place(range.end - 1, (cell, x) => x <= cell.to);
-    if (r1 === r2 && c1 === c2) {
-      const cell = cellsOf(rows[r1])[c1];
-      return clean(md.slice(Math.max(range.start, cell.from), Math.min(range.end, cell.to)));
+// Tables (GFM) are drawn as grids of cells rather than by TextView, so a drag selects a rectangle of cells, as a spreadsheet
+// does, instead of running along the text (tableGrid). splitTables takes them out of a message; the text around stays Markdown.
+const TABLE_DELIM = /^ {0,3}\|?\s*:?-+:?\s*(\|\s*:?-+:?\s*)*\|?\s*$/;
+const NUMBER = /^[-+]?[$₩€£¥]?\d[\d,]*(\.\d+)?%?$/;
+const CELL_PAD = 10;   // a cell's left and right padding
+
+// A row's cells lie between its unescaped pipes; the pipes at either end are optional.
+function cellsOf(line) {
+  return line.trim().replace(/^\|/, "").replace(/(?<!\\)\|$/, "").split(/(?<!\\)\|/).map((c) => c.trim());
+}
+
+// A cell's text without its markup, as it is copied: links keep their text, ** and ` go, \| is a pipe, <br> a space.
+function cellText(s) {
+  return s.replace(/\[([^\]]*)\]\((?:<[^>]*>|[^)]*)\)/g, "$1").replace(/(?<!\\)\*\*|`/g, "").replace(/\\\|/g, "|").replace(/<br\s*\/?>/gi, " ").trim();
+}
+
+// A cell's Markdown as pieces drawn one after another: links ({url}), **bold**, `code`, <br> line breaks ({br}), the rest plain.
+function cellPieces(s) {
+  return s.split(/(\[[^\]]*\]\((?:<[^>]*>|[^)]*)\)|\*\*[^*]+\*\*|`[^`]+`|<br\s*\/?>)/i).filter(Boolean).map((p) => {
+    const link = /^\[([^\]]*)\]\((?:<([^>]*)>|([^)]*))\)$/.exec(p);
+    if (link) return { text: cellText(link[1]), url: link[2] ?? link[3], code: link[1].startsWith("`") };
+    if (/^<br/i.test(p)) return { br: true };
+    return { text: /^(\*\*|`)/.test(p) ? cellText(p) : p.replace(/\\\|/g, "|"), bold: p.startsWith("**"), code: p.startsWith("`") };
+  });
+}
+
+// Markdown split at its tables: { md } for the text between them, { table: { md, align, rows } } for each, rows[0] being its
+// header. A table is a header row, a delimiter row (|---|:-:|) with as many cells, then rows until a blank line or a line
+// without a pipe; fenced code is left alone. `cell` rewrites each cell (linkPaths in replies). A column the delimiter row
+// gives no alignment is right-aligned when its values are all numbers.
+function splitTables(md, cell = (s) => s) {
+  const lines = md.split("\n"), parts = [];
+  let prose = [], fence = null;
+  const flush = () => { if (prose.join("").trim()) parts.push({ md: prose.join("\n") }); prose = []; };
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i], f = /^ {0,3}(`{3,}|~{3,})/.exec(line)?.[1];
+    if (fence) { if (f?.[0] === fence[0] && f.length >= fence.length && !line.trim().slice(f.length)) fence = null; }
+    else if (f) fence = f;
+    else if (/^ {0,3}\S/.test(line) && line.includes("|") && lines[i + 1]?.includes("|") && TABLE_DELIM.test(lines[i + 1])
+      && cellsOf(line).length === cellsOf(lines[i + 1]).length) {
+      let end = i + 2;
+      while (end < lines.length && lines[end].includes("|") && lines[end].trim()) end++;
+      const head = cellsOf(line), body = lines.slice(i + 2, end).map(cellsOf);
+      const rows = [head, ...body].map((row) => head.map((_, c) => cell(row[c] ?? "")));
+      const align = cellsOf(lines[i + 1]).map((d, c) => (/^:-+:$/.test(d) ? "center" : /-:$/.test(d) ? "right" : /^:/.test(d) ? "left"
+        : rows.slice(1).some((row) => row[c]) && rows.slice(1).every((row) => !row[c] || NUMBER.test(cellText(row[c]))) ? "right" : "left"));
+      flush();
+      parts.push({ table: { md: lines.slice(i, end).join("\n"), align, rows } });
+      i = end - 1;
+      continue;
     }
-    const lo = Math.min(c1, c2), hi = Math.max(c1, c2);
-    return rows.slice(r1, r2 + 1).map((n) => cellsOf(n).slice(lo, hi + 1).map((cell) => clean(md.slice(cell.from, cell.to))).join("\t")).join("\n");
+    prose.push(line);
   }
-  return null;
+  flush();
+  return parts;
+}
+
+// Column widths. A column's natural width holds its longest cell on one line; its least holds its header on one line and the
+// longest word of its values. Natural widths that fit in `avail` are kept (a table need not fill the line); otherwise each
+// column gets its least and the room left goes to the columns that want more, in proportion to how much more, and only
+// those wrap. When even the least widths do not fit, the columns that wrap anyway give way, and words break inside them;
+// the others (numbers, single words) only when that is not enough, all alike.
+function columnWidths(natural, least, avail) {
+  const sum = (xs) => xs.reduce((a, b) => a + b, 0);
+  if (sum(natural) <= avail) return natural;
+  if (sum(least) >= avail) {
+    const soft = least.map((l, i) => (natural[i] > l ? l : 0)), hard = sum(least) - sum(soft);
+    return hard < avail && sum(soft) ? least.map((l, i) => (soft[i] ? (l * (avail - hard)) / sum(soft) : l)) : least.map((l) => (l * avail) / sum(least));
+  }
+  const want = natural.map((n, i) => Math.max(0, n - least[i])), spare = Math.max(0, avail - sum(least));
+  return least.map((l, i) => l + (sum(want) ? (spare * want[i]) / sum(want) : 0));
+}
+
+// The cells from one corner to the other as text for a spreadsheet: a row per line, a tab between cells.
+function tsv(rows, [r1, c1], [r2, c2]) {
+  const cols = [Math.min(c1, c2), Math.max(c1, c2) + 1];
+  return rows.slice(Math.min(r1, r2), Math.max(r1, r2) + 1).map((row) => row.slice(...cols).map(cellText).join("\t")).join("\n");
 }
 
 // An absolute path in inline code in a reply becomes a link (file:///…) that openLink opens, so the owner need not go find it.
@@ -263,6 +301,13 @@ export default class BotChat extends View {
     this.asking = "";
     this.openTools = new Set();
     this.selGen = new Map();   // message id -> how many selections were copied from it (copySelection)
+    // Tables drawn as grids (tableGrid): the selection { key, rows, from, to, dragging, copied } (one table at a time), text
+    // widths measured by measurer() (by string, in w() units), each table's room as laid out, and its widths by source.
+    this.grid = null;
+    this.sizes = new Map();
+    this.tableRoom = new Map();
+    this.tableLayout = new Map();
+    this.unit = 0;   // a measured width per unit of w(): sizes come back scaled by the window's zoom (the root's probe)
     this.attachments = [];    // pictures pasted or dropped, shown above the input and sent as paths after the text
     this.imageCopies = new Map();   // message id + image path outside the app folder -> its copy's app-relative path (copyImages)
     this.scroll = ScrollHandle.new();
@@ -653,10 +698,9 @@ export default class BotChat extends View {
 
   // A message view never holds the keyboard, so Ctrl+C cannot reach its selection: copy it when the drag ends, as a terminal
   // does. A TextView also starts no new selection while it holds one, so the view is redrawn fresh (a new id) after each copy.
-  // In a table it copies cells (tableCopy): `md` is the source the view drew, false for a code block.
-  copySelection(m, s, cx, md) {
+  copySelection(m, s, cx) {
     if (!s?.text) return;
-    cx.write_to_clipboard((md && tableCopy(md, s.range)) || s.text);
+    cx.write_to_clipboard(s.text);
     this.selGen.set(m.id, (this.selGen.get(m.id) ?? 0) + 1);
     this.copied = m.id;
     cx.notify();
@@ -790,10 +834,13 @@ export default class BotChat extends View {
     // A message waiting to be read back shows its own image paths as pictures too.
     const images = m.images ?? (m.pending ? m.text.match(IMAGE_PATH) ?? [] : []);
     const text = m.pending && images.length ? withoutImages(m.text) : m.text;
-    const md = text && hardBreaks(text);
+    // Tables in it are drawn as grids (tableGrid); a bubble with one takes its full width, which the grid fits in.
+    const parts = text ? (m.tparts ??= splitTables(text)) : [];
     return v_flex().w_full().items_end().gap(4)
       .when(Boolean(text), (el) => el.child(div().max_w("80%").px(14).py(10).rounded(18).bg(t.selected).text_color(t.foreground).when(m.pending, (el) => el.opacity(0.7))
-        .child(TextView.markdown(`m-${m.id}-${this.selGen.get(m.id) ?? 0}`, md).selectable(true).on_selection_change((s, cx) => this.copySelection(m, s, cx, md)))))
+        .when(parts.some((p) => p.table), (el) => el.w("80%").flex().flex_col().gap(8))
+        .children(parts.map((p, i) => (p.table ? this.tableGrid(t, `${m.id}-${i}`, p.table)
+          : TextView.markdown(`m-${m.id}-${i}-${this.selGen.get(m.id) ?? 0}`, hardBreaks(p.md)).selectable(true).on_selection_change((s, cx) => this.copySelection(m, s, cx)))))))
       // What a / command printed (the agent shows it in the terminal only).
       .when(Boolean(m.output), (el) => el.child(div().max_w("80%").px(12).py(8).rounded(10).border_1().border_color(t.border).text_size(12.5).text_color(t.muted)
         .child(TextView.markdown(`o-${m.id}`, hardBreaks(m.output)))))
@@ -841,10 +888,10 @@ export default class BotChat extends View {
           h_flex().id(`tool-${m.id}-${i}`).gap(8).text_size(12)
             .child(div().flex_none().text_color(t.muted).child(d.name))
             .child(div().min_w(0).truncate().text_color(t.dim).child(d.detail))))))
-        .when(Boolean(m.text), (el) => el.child(v_flex().gap(8).text_color(t.foreground).children((m.parts ??= splitFences(m.text)).map((p, i) => {
-          const md = p.code === undefined ? linkPaths(hardBreaks(p.md)) : p.md;
-          const view = TextView.markdown(`m-${m.id}-${i}-${this.selGen.get(m.id) ?? 0}`, md)
-            .selectable(true).on_selection_change((s, cx) => this.copySelection(m, s, cx, p.code === undefined && md)).on_link_click((url) => openLink(url));
+        .when(Boolean(m.text), (el) => el.child(v_flex().gap(8).text_color(t.foreground).children((m.parts ??= splitFences(m.text).flatMap((p) => (p.code === undefined ? splitTables(p.md, linkPaths) : [p]))).map((p, i) => {
+          if (p.table) return this.tableGrid(t, `${m.id}-${i}`, p.table);
+          const view = TextView.markdown(`m-${m.id}-${i}-${this.selGen.get(m.id) ?? 0}`, p.code === undefined ? linkPaths(hardBreaks(p.md)) : p.md)
+            .selectable(true).on_selection_change((s, cx) => this.copySelection(m, s, cx)).on_link_click((url) => openLink(url));
           if (p.code === undefined) return div().child(view);
           // A code block copies its code alone (without the fence) from the button at the right of the line above it, where it
           // covers neither the language nor a long line of code.
@@ -856,6 +903,81 @@ export default class BotChat extends View {
             .child(this.copied === key ? tr("복사됨", "Copied") : tr("복사", "Copy")))).child(view);
         }))))
         .when(m.images.length > 0, (el) => el.child(h_flex().flex_wrap().gap(8).children(this.pictures(m, m.images, t)))));
+  }
+
+  // A table as a grid of cells (splitTables). Its columns fit their text (columnWidths) in the room the chat gives it, again
+  // when that changes. Text widths are measured once by invisible copies (measurer) and kept by string; the widths by the
+  // table's source and room. A drag from one cell to another selects the rectangle between them, letting go copies it
+  // (finishGrid), and a press outside the table lets the selection go.
+  tableGrid(t, key, table) {
+    const { rows } = table, unit = this.unit, room = (this.tableRoom.get(key) ?? 0) / (unit || 1) - 2;
+    const words = (raw) => cellText(raw).split(/(?<=\s)/).filter((w) => w.trim());   // as pieceViews draws them, each with its space
+    table.need ??= [...new Set([...rows.flat().map((raw) => `c:${raw}`), ...rows.slice(1).flat().flatMap((raw) => words(raw).map((w) => `w:${w}`))])];
+    const missing = unit ? table.need.filter((k) => !this.sizes.has(k)) : [];
+    let layout = this.tableLayout.get(table.md);
+    if (unit && room > 0 && !missing.length && layout?.room !== room) {
+      const size = (k) => this.sizes.get(k) + 2 * CELL_PAD + 2;   // the padding, the cell's border and a pixel to spare
+      const natural = rows[0].map((_, c) => Math.max(...rows.map((row) => size(`c:${row[c]}`))));
+      const least = rows[0].map((_, c) => Math.max(size(`c:${rows[0][c]}`), ...rows.slice(1).flatMap((row) => words(row[c]).map((w) => size(`w:${w}`)))));
+      layout = { room, widths: columnWidths(natural, least, room) };
+      this.tableLayout.set(table.md, layout);
+    }
+    const g = this.grid?.key === key ? this.grid : null;
+    const inBox = (r, c) => Boolean(g) && r >= Math.min(g.from[0], g.to[0]) && r <= Math.max(g.from[0], g.to[0]) && c >= Math.min(g.from[1], g.to[1]) && c <= Math.max(g.from[1], g.to[1]);
+    const width = layout ? layout.widths.reduce((a, b) => a + b, 0) : 0;
+    return div().id(`grid-room-${key}`).w_full().relative()
+      .on_size_change((s, cx) => { if (this.tableRoom.get(key) !== s.width) { this.tableRoom.set(key, s.width); cx.notify(); } })
+      .when(missing.length > 0, (el) => el.child(this.measurer(t, key, missing)))
+      .when(Boolean(layout), (el) => el.child(v_flex().id(`grid-${key}`).relative().flex_none().w(width + 2).border_1().border_color(t.border)
+        .when(Boolean(g), (x) => x.on_mouse_down_out((_e, cx) => { if (this.grid === g && !g.dragging) { this.grid = null; cx.notify(); } }))
+        .children(rows.map((row, r) => h_flex().items_stretch().when(r < rows.length - 1, (x) => x.border_b_1()).border_color(t.border)
+          .children(row.map((_raw, c) => this.gridCell(t, key, table, r, c, layout.widths[c], inBox(r, c), g)))))
+        .when(Boolean(g?.copied), (x) => x.child(div().absolute().top(-10).right(8).px(6).rounded(4).bg(t.solid).text_color(t.solid_foreground)
+          .text_size(11).child(tr("복사됨", "Copied"))))));
+  }
+
+  gridCell(t, key, table, r, c, width, selected, g) {
+    const align = table.align[c];
+    return div().id(`cell-${key}-${r}-${c}`).flex_none().w(width).px(CELL_PAD).py(7).overflow_hidden().flex().flex_wrap().items_start().content_start()
+      .when(align === "right", (x) => x.justify_end()).when(align === "center", (x) => x.justify_center())
+      .when(c < table.align.length - 1, (x) => x.border_r_1()).border_color(t.border)
+      .when(r === 0, (x) => x.bg(t.foreground + "0f"))   // as TextView drew a header: the text color at 6% over the background
+      .when(selected, (x) => x.bg(t.selection))
+      .on_mouse_down("left", (_e, cx) => { this.grid = { key, rows: table.rows, from: [r, c], to: [r, c], dragging: true }; cx.notify(); })
+      .when(Boolean(g?.dragging), (x) => x.on_mouse_move((e, cx) => {
+        if (e.pressed_button !== "left") return this.finishGrid(cx);   // let go outside the window
+        if (g.to[0] !== r || g.to[1] !== c) { g.to = [r, c]; cx.notify(); }
+      }))
+      .children(this.pieceViews(t, table.rows[r][c], `cell-${key}-${r}-${c}`));
+  }
+
+  // A cell's pieces (cellPieces), plain and bold text a word at a time: the cell wraps between words (text alone breaks
+  // Korean between any two syllables), and min_w(0) lets a word longer than the cell wrap inside it. `id` is given for a
+  // cell drawn, not for the measurer's copies: a link there opens on a click, and pressing it starts no selection.
+  pieceViews(t, raw, id) {
+    return cellPieces(raw).flatMap((p, i) => (p.br ? [div().w_full().h(0)] : (p.code || p.url ? [p.text] : p.text.split(/(?<=\s)/)).map((word, j) => div().min_w(0)
+      .when(Boolean(p.bold), (x) => x.font_semibold())
+      .when(Boolean(p.code), (x) => x.rounded(3).bg(t.foreground + "0f").font_family(String(settings()?.font ?? "monospace")).text_size(12.5))
+      .when(Boolean(p.url), (x) => x.text_color(t.accent))
+      .when(Boolean(p.url && id), (x) => x.id(`${id}-${i}-${j}`).cursor_pointer().on_mouse_down("left", (_e, cx) => cx.stop_propagation()).on_click(() => openLink(p.url)))
+      .child(word))));
+  }
+
+  // Invisible one-line copies of a table's cells (c:<cell>) and words (w:<word>), laid out to read their widths.
+  measurer(t, key, keys) {
+    return div().absolute().top_0().left_0().invisible().children(keys.map((k, i) => h_flex().id(`measure-${key}-${i}`).absolute().whitespace_nowrap()
+      .children(k.startsWith("c:") ? this.pieceViews(t, k.slice(2)) : [div().child(k.slice(2))])
+      .on_size_change((s, cx) => { if (!this.sizes.has(k) && this.unit) { this.sizes.set(k, s.width / this.unit); cx.notify(); } })));
+  }
+
+  // Letting go of a drag in a table copies the rectangle as TSV and shows "Copied" on the table for a moment.
+  finishGrid(cx) {
+    const g = this.grid;
+    g.dragging = false;
+    g.copied = true;
+    cx.write_to_clipboard(tsv(g.rows, g.from, g.to));
+    cx.notify();
+    cx.timer.after(1500, (cx) => { g.copied = false; cx.notify(); });
   }
 
   statusRows(status, t) {
@@ -1053,6 +1175,10 @@ export default class BotChat extends View {
     // min_w(0) + overflow_hidden: a wide table or code line must not widen this chat's pane and squeeze the ones beside it.
     // The chat's header (bot, model, conversation name, Chats / Memory / Terminal) is drawn by the pane header (pane-bots).
     return v_flex().id("chat-root").size_full().min_w(0).min_h(0).overflow_hidden().bg(t.background).text_size(14)
+      .on_window_mouse_up("left", (_e, cx) => { if (this.grid?.dragging) this.finishGrid(cx); })
+      // A box 100 wide, measured: sizes come back scaled by the window's zoom, and w() takes them unscaled (tableGrid).
+      .child(div().id("unit-probe").absolute().w(100).h(0).invisible()
+        .on_size_change((s, cx) => { if (s.width / 100 !== this.unit) { this.unit = s.width / 100; cx.notify(); } }))
       .when(this.showModel, (body) => body.child(this.modelPanel(t)))
       .when(this.showSessions, (body) => body.child(this.sessionList(t)))
       .when(!this.showSessions, (body) => body.child(v_flex().id("chat").flex_1().min_h(0).overflow_y_scrollbar().track_scroll(this.scroll)

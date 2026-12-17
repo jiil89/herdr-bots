@@ -101,14 +101,17 @@ def unwrap(text):
     return (pasted.group(1) if pasted else text), bool(found)
 
 
-def user_entry(id_, text, at):
+def user_entry(id_, text, at, images=()):
     text, wrapped = unwrap(text)
     # Internal messages such as <command-name>, <environment_context> or injected instructions are not conversation.
-    if not text.strip() or text.lstrip().startswith(("<", "# AGENTS.md instructions")):
+    if not (text.strip() or images) or text.lstrip().startswith(("<", "# AGENTS.md instructions")):
         return None
     scheduled = re.match(r"^\[(스케줄|schedule)\]\s*", text)
-    return {"id": id_, "role": "user", "text": text[scheduled.end():] if scheduled else text, "at": at,
-            "source": "schedule" if scheduled else None, "hc": wrapped}
+    entry = {"id": id_, "role": "user", "text": text[scheduled.end():] if scheduled else text, "at": at,
+             "source": "schedule" if scheduled else None, "hc": wrapped}
+    if images:
+        entry["images"] = list(images)
+    return entry
 
 
 class Turns:
@@ -441,7 +444,8 @@ class Claude(Provider):
                 text = "\n".join(p if isinstance(p, str) else p.get("text", "") for p in pieces
                                   if isinstance(p, str) or (isinstance(p, dict) and p.get("type") == "text"))
                 text = re.sub(r"\[Image #\d+\]\s*|</?pasted_content[^>]*>", "", text)
-                turns.user(user_entry(d.get("uuid"), text.strip(), at))
+                # An image sent without text leaves only "[Image #1]" there; the files are in inlinedImagePaths.
+                turns.user(user_entry(d.get("uuid"), text.strip(), at, queued.get("inlinedImagePaths") or ()))
             elif command and command.group(1) in ("/rename", "/clear"):
                 renaming = True
             elif printed and renaming:

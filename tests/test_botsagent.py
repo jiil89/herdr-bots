@@ -218,4 +218,10 @@ with tempfile.TemporaryDirectory() as top:
     with open(os.path.join(top, "b1", "CLAUDE.md"), encoding="utf-8") as f:
         persona = f.read()
     assert all(s in persona for s in ("rule one", "soul", "mem")) and "@" not in persona, persona
+# A picture sent while the agent works is only a queued_command with "[Image #1]" and inlinedImagePaths: kept, with its image.
+msgs = P["claude"].parse(write([
+    {"type": "attachment", "uuid": "q", "timestamp": ts, "attachment": {
+        "type": "queued_command", "prompt": "[Image #1]", "commandMode": "prompt", "inlinedImagePaths": ["/x/a.png"]}}]))
+assert [(m["text"], m.get("images")) for m in msgs] == [("", ["/x/a.png"])], msgs
+print("ok queued image")
 print("all ok")

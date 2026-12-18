@@ -705,14 +705,14 @@ export default class Bots extends View {
       working: { text: tr("작업 중", "working"), color: t.working, dot: t.working, strong: true },
       done: { text: tr("완료", "done"), color: t.done, dot: t.done },
     };
-    const shown = STATUS[status] ?? { text: this.opening.has(name) ? tr("띄우는 중…", "starting…") : this.looking.has(name) ? tr("둘러보는 중…", "looking around…") : this.schedules[name] ?? "", color: t.dim, dot: status ? t.idle : null };
+    const shown = STATUS[status] ?? { text: this.opening.has(name) ? tr("띄우는 중…", "starting…") : this.looking.has(name) ? tr("둘러보는 중…", "looking around…") : [!terminal && tr("꺼짐", "off"), this.schedules[name]].filter(Boolean).join(" · "), color: t.dim, dot: status ? t.idle : null };
     const open = this.upnext[name] ?? 0;
     return h_flex().id(`bot-${name}`).h(30).flex_none().px(8).gap(8).items_center().rounded(8)
       .cursor_pointer().hover((x) => x.bg(t.hover))
       .tooltip(tr(`${terminal ? "채팅 보기" : "띄우고 채팅 보기"} (터미널은 Agents에서) · 우클릭: 메뉴`, `${terminal ? "Show chat" : "Start and show chat"} (terminal: Agents) · right-click: menu`))
       .on_click((_e, cx) => this.open(name, cx))
       .on_mouse_down("right", () => openOverlay({ mod: "bots", kind: "popup", width: 300, height: 326, props: { menu: name } }))
-      .child(div().flex_none().p(1).rounded(6).border_1().border_color(shared("bots.colors")?.[name] ?? t.border)
+      .child(div().flex_none().p(1).rounded(6).border_1().border_color(shared("bots.colors")?.[name] ?? t.border).when(!terminal, (x) => x.opacity(0.45))
         .child(image(iconOf(name)).size(16).rounded(4)))
       .child(div().flex_none().max_w(110).truncate().text_color(terminal ? t.foreground : t.muted).child(titleOf(name)))
       .child(div().flex_1().min_w(0).truncate().text_size(11.5).text_color(shown.color).when(Boolean(shown.strong), (x) => x.font_medium()).child(shown.text))

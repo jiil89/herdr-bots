@@ -7,6 +7,7 @@
   herdr-bot dm <to> <text>        (inside a bot) message another bot directly. At most 4 hops; the bot that woke you only gets a notification
   herdr-bot start-room <name> <room> <session>   start a room-only session (called by the relay)
   herdr-bot stop-room <name> <room>
+  herdr-bot stop <name>           end the bot's 1:1 terminal (the conversation stays; start, send, dm and schedule resume it)
   herdr-bot hooks <name>          install the hooks in the bot folder (SOUL/MEMORY change notes, reflection)
   herdr-bot reflect <name>        run a reflection now (normally every 5 turns)
   herdr-bot restart <name>        restart (continue the last conversation, reread model and effort)
@@ -360,6 +361,10 @@ def main(argv):
         rterm = room_term(name, arg(3, "room"))
         if live(rterm):
             run([HC, "kill", rterm])
+    elif cmd == "stop":
+        # Only kill, no rm: the finished terminal keeps the bot's tab and its chat pane; the next start replaces it.
+        if live(term):
+            run([HC, "kill", term])
     elif cmd == "hooks":
         write_hooks(home)
         print(os.path.join(home, ".claude", "settings.json"))

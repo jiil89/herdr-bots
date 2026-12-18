@@ -17,6 +17,7 @@ const ROUNDS = 3;          // bot rounds per human message (same value as Hermes
 const ROOT_MESSAGES = 10;  // most bot replies per human message; then pause, and Continue allows one more batch (at most 5 times)
 const CONTINUES = 5;
 const ROOM_IDLE_MIN = 30;  // room sessions idle this long are stopped (the conversation stays and is resumed next time)
+const BOT_IDLE_MIN = 30;   // the same for a bot's 1:1 session: chat, herdr-bot send/dm/schedule start it again with --resume
 const CONTEXT_CHARS = 24_000; // most characters of room history handed to a bot when it wakes (same as Orca BOT_GROUP_CONTEXT_MAX)
 const newId = () => `m${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
 const BOTSDB = () => `${home()}/.herdr-bots/bin/botsdb`;
@@ -119,6 +120,25 @@ export const statusOf = (bot, room) => {
   return terminal ? agents().find((a) => a.address === terminal.address)?.status ?? "idle" : null;
 };
 const botStatus = (bot) => statusOf(bot, null);
+
+// 1:1 bot sessions the app sees at rest: the agent has been idle or done (not working, not waiting for an answer) for BOT_IDLE_MIN
+// since it last changed state, which a fresh start also sets, and no live terminal below it (a worker started with hc run has the
+// bot as its parent; a restarted bot gets a new terminal id and would lose the worker's hc send report). Rooms are not touched.
+export function restingBots(now, terms, agentList) {
+  const live = terms.filter((x) => x.state === "live");
+  const under = (x, root) => {
+    for (let p = x.parent, n = 0; p && n < 8; n++) { if (p === root) return true; p = live.find((y) => y.address === p)?.parent; }
+    return false;
+  };
+  return live.filter((x) => x.labels?.["herdr.bot"] && !x.labels["herdr.room"] && !x.program?.shell).flatMap((x) => {
+    const a = agentList.find((y) => y.address === x.address);
+    const since = Math.max(a?.since ?? 0, x.created_ms ?? 0);
+    const rest = a && (a.status === "idle" || a.status === "done") && x.status !== "working" && since && now - since > BOT_IDLE_MIN * 60_000;
+    return rest && !live.some((y) => under(y, x.address)) ? [{ bot: x.labels["herdr.bot"], address: x.address }] : [];
+  });
+}
+// botsagent activity: the conversation file has not changed for BOT_IDLE_MIN and no sub-agent is running.
+export const quiet = (a, now) => Boolean(a) && !a.agents && now - a.at > BOT_IDLE_MIN * 60_000;
 
 // The reply to the message carrying marker (room message id or DM id), read from the bot's agent session by botsagent:
 // null while there is none, {silent} for "quiet", else {text}. room "-" and session "-" mean the 1:1 session.
@@ -287,7 +307,33 @@ export default class Bots extends View {
       if (this.pending || Date.now() - (this.relayedAt ?? 0) > 30_000) await this.kick(cx);
     }));
     // The app does not report bot folders or plists, so reread them every minute. Status redraws whenever agents() changes.
-    cx.timer.every(60_000, (cx) => cx.spawn(async (cx) => { await this.reload(cx); cx.notify(); }));
+    cx.timer.every(60_000, (cx) => cx.spawn(async (cx) => {
+      await this.reload(cx);
+      cx.notify();
+      await this.stopIdleBots().catch((e) => console.error("bots idle stop", e));
+    }));
+  }
+
+  // Stop bots that have been at rest for BOT_IDLE_MIN (about 175 MB each). Everything is read again right before a stop:
+  // a message that arrived meanwhile starts the clock over.
+  async stopIdleBots() {
+    if (this.stoppingIdle) return;
+    this.stoppingIdle = true;
+    try {
+      const resting = restingBots(Date.now(), terminals(), agents());
+      if (!resting.length) return;
+      const r = await runBot(BOTSAGENT(), ["activity", ...resting.map((x) => x.bot)]);
+      if (r.code !== 0) return;
+      const activity = JSON.parse(r.stdout);
+      for (const { bot } of resting) {
+        const now = Date.now();
+        if (quiet(activity[bot], now) && restingBots(now, terminals(), agents()).some((x) => x.bot === bot)) {
+          await runBot(this.bin, ["stop", bot], { timeout: 60_000 }).catch(() => {});
+        }
+      }
+    } finally {
+      this.stoppingIdle = false;
+    }
   }
 
   async reload(cx) {

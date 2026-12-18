@@ -224,4 +224,33 @@ msgs = P["claude"].parse(write([
         "type": "queued_command", "prompt": "[Image #1]", "commandMode": "prompt", "inlinedImagePaths": ["/x/a.png"]}}]))
 assert [(m["text"], m.get("images")) for m in msgs] == [("", ["/x/a.png"])], msgs
 print("ok queued image")
+# activity (idle stop): the newest 1:1 conversation's time, and sub-agents that are not finished and were written to lately.
+with tempfile.TemporaryDirectory() as top:
+    import time
+    fake = sqlite3.connect(":memory:")
+    fake.row_factory = sqlite3.Row
+    fake.executescript("create table bots (id text, model text, effort text, provider text);"
+                       "create table room_members (bot text, session_id text);")
+    claude = P["claude"]
+    claude.folder = lambda home: top
+    old, last = time.time() - 3600, time.time() - 2400
+    for name, at in (("older", old), ("s1", last)):
+        open(os.path.join(top, name + ".jsonl"), "w").close()
+        os.utime(os.path.join(top, name + ".jsonl"), (at, at))
+    os.makedirs(os.path.join(top, "s1", "subagents"))
+    def worker(id_, meta, age):
+        for suffix, body in ((".meta.json", json.dumps(meta)), (".jsonl", json.dumps({"type": "user", "timestamp": ts}) + "\n")):
+            path = os.path.join(top, "s1", "subagents", f"agent-{id_}{suffix}")
+            with open(path, "w") as f:
+                f.write(body)
+            os.utime(path, (time.time() - age, time.time() - age))
+    worker("fin", {"finished": True}, 10)             # finished: not running
+    worker("stale", {"description": "x"}, 20 * 60)    # no record for 20 minutes: not running
+    got = agent.activity(fake, ["b1"])["b1"]
+    assert got["agents"] == 0 and abs(got["at"] - last * 1000) < 2000, got
+    worker("live", {"description": "x"}, 60)
+    assert agent.activity(fake, ["b1"])["b1"]["agents"] == 1
+    claude.folder = lambda home: os.path.join(top, "none")
+    assert agent.activity(fake, ["b1"]) == {"b1": {"at": 0, "agents": 0}}
+    print("ok activity")
 print("all ok")

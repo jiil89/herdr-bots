@@ -10,6 +10,7 @@
   botsagent last-reply <bot>            the last bot text of the 1:1 session
   botsagent commands <bot>              what the bot's agent runs when a message starts with / -> [{name, about}]
   botsagent watch-dirs                  folders where the bots' conversations change
+  botsagent activity <bot>...           per bot: when its 1:1 conversation last changed and how many sub-agents run -> {bot: {"at" (ms), "agents"}}
   botsagent use <bot> <provider>        switch the bot to that agent with its default model and effort
 """
 import datetime
@@ -987,6 +988,24 @@ def transcript(db, bot, session):
             "agents": [] if session else provider.subagents(real)}
 
 
+SUBAGENT_LIVE_MS = 15 * 60_000   # a sub-agent not finished and written to this recently is running
+
+
+def activity(db, bots):
+    """What herdr-bot's idle stop needs to know about each bot's 1:1 session (rooms have their own sessions and are not asked)."""
+    result = {}
+    for bot in bots:
+        provider, files = chat_files(db, bot)
+        if not files:
+            result[bot] = {"at": 0, "agents": 0}
+            continue
+        path = files[0][1]
+        now = datetime.datetime.now().timestamp() * 1000
+        running = [a for a in provider.subagents(path.split("#")[0]) if not a["done"] and now - a["last_at"] < SUBAGENT_LIVE_MS]
+        result[bot] = {"at": int(provider.mtime(path) * 1000), "agents": len(running)}
+    return result
+
+
 # Nothing to say: "quiet" as the room asks, or a stock line for no reply. Claude Code itself writes "No response requested."
 # when it resumes a session whose last message got no answer (a turn interrupted by Stop, say).
 QUIET = re.compile(r"(조용|quiet|no response (requested|needed|necessary)|no reply needed|nothing (to add|further)|(할 말|답할 것) 없음)[.!。]?", re.I)
@@ -1173,6 +1192,8 @@ def main(argv):
                    (provider.id, provider.default_model, provider.default_effort, bot_home(argv[2]) and argv[2]))
         db.commit()
         print(json.dumps({"provider": provider.id, "model": provider.default_model, "effort": provider.default_effort}))
+    elif cmd == "activity":
+        print(json.dumps(activity(db, [bot_home(b) and b for b in argv[2:]])))
     elif cmd == "watch-dirs":
         dirs = set()
         for bot in botsdb.bot_ids():

@@ -4,7 +4,6 @@
 import { View, div, image, svg } from "gpui-kit";
 import { v_flex, h_flex, TextareaState, Textarea, ScrollHandle, TextView } from "gpui-base";
 import { props, agents, terminals, run, theme, exec, hc, home, checking, shared, setShared, closeOverlay, openOverlay, panes, spaces, window, watchFolder, readTextFile, appHome, settings } from "herdr";
-import * as fs from "fs/promises";
 
 const BIN = (h) => `${h}/.herdr-bots/bin/herdr-bot`;
 const BOTSDB = (h) => `${h}/.herdr-bots/bin/botsdb`;
@@ -45,8 +44,6 @@ function chatsOnScreen() {
   const all = panes().filter((p) => p.mod === "bot-chat");
   return (screen = { all, on: all.filter((p) => tabs.has(p.tab) && (!tabs.get(p.tab).zoomed || p.zoomed)) });
 }
-// A file's modification time and size, null when it cannot be read.
-const statKey = (path) => fs.stat(path).then((s) => `${s.mtimeMs}:${s.size}`, () => null);
 const LAMB = "mods/bots/lamb.png";
 const COLUMN = 760;
 // UI text follows the system language (the Bots mod puts it in shared("bots.lang")): Korean when Korean comes first, English otherwise.
@@ -418,10 +415,9 @@ export default class BotChat extends View {
       this.scrollTo = "end";
       await this.facts();
       cx.notify();
-      this.watching = true;
       for (;;) {
         const changed = await watchFolder(this.dir).catch(() => null);
-        if (changed === null) { this.watching = false; return; }
+        if (changed === null) return;
         // Out of sight, the change waits for the slow look below (or for the chat to be shown).
         if (this.shown()) await this.refresh(cx, false); else this.dirty = true;
       }
@@ -435,7 +431,7 @@ export default class BotChat extends View {
       // only every 10 s, and only for a bot at work or a change the watcher saw.
       if (this.shown() ? busy || Date.now() - (this.loadedAt ?? 0) > 30_000 : (busy || this.dirty) && Date.now() - (this.lookedAt ?? 0) > 10_000) {
         this.lookedAt = Date.now();
-        await this.refresh(cx, true, await this.unchanged());
+        await this.refresh(cx, true);
       }
       if (this.pendingRestart && this.status() !== "working") await this.applyModel(cx);
     }));
@@ -444,14 +440,6 @@ export default class BotChat extends View {
       const r = await runBot(BOTSAGENT(home()), ["commands", this.bot]).catch(() => null);
       this.commands = r?.code === 0 ? JSON.parse(r.stdout) : [];
     });
-  }
-
-  // True when the transcript file is as it was at the last read, so a look can skip botsagent: only while the watcher runs
-  // (it sees a newer session's file, which this file's stat cannot), no agent of the bot runs (their files are apart), and
-  // for 30 s at most.
-  async unchanged() {
-    if (!this.watching || this.dirty || this.clearedAt || !this.fileKey || this.runningAgents().length || Date.now() - (this.loadedAt ?? 0) > 30_000) return false;
-    return (await statKey(this.file)) === this.fileKey;
   }
 
   // Whether this chat can be seen. Another tab, a zoomed sibling or a window put away cannot, and its timers slow down.
@@ -463,14 +451,13 @@ export default class BotChat extends View {
     return !all.some(mine) || on.some(mine);
   }
 
-  async refresh(cx, withFacts, skipLoad = false) {
+  async refresh(cx, withFacts) {
     if (this.loading) { this.reloadAgain = true; return; }
     this.loading = true;
     try {
       do {
         this.reloadAgain = false;
-        const changed = !skipLoad && await this.load();
-        skipLoad = false;   // a change seen meanwhile (reloadAgain) is read in full
+        const changed = await this.load();
         const status = this.status();
         const active = status === "working" || status === "blocked";
         if (active && withFacts) await this.facts();
@@ -485,17 +472,11 @@ export default class BotChat extends View {
   async load() {
     this.loadedAt = Date.now();
     this.dirty = false;
-    // Taken before the read: a write during it shows as a change at the next look.
-    const statBefore = this.file ? await statKey(this.file) : null;
     // The current conversation (no view) is the 1:1 session, room sessions excluded; botsagent picks it.
     const r = await runBot(BOTSAGENT(home()), ["transcript", this.bot, this.view ?? ""]);
     if (r.code !== 0) return false;
     const read = JSON.parse(r.stdout);
     this.dir = read.dir;
-    // The stamp is "path:mtime:size": the transcript's own file, for unchanged().
-    const file = /^(.*):[^:]+:\d+$/.exec(read.stamp ?? "")?.[1]?.split("#")[0] ?? null;
-    this.fileKey = file && file === this.file ? statBefore : null;
-    this.file = file;
     // The bot's agents write their own files, so they are compared apart from the transcript's stamp.
     const agents = this.view ? [] : read.agents ?? [];
     const agentsChanged = JSON.stringify(agents) !== JSON.stringify(this.agents);

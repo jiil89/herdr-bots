@@ -40,7 +40,7 @@ export default class WorkspaceStatus extends View {
       cx.notify();
     });
     poll(cx);
-    cx.timer.every(5000, poll);
+    cx.timer.every(10_000, poll);   // botsdb usage takes a sample of every process; the CPU figure is the average since the last one
     const pollClaude = (cx) => window()?.visible === false || cx.spawn(async (cx) => {
       this.claude = await claudeUsage().catch(() => null);
       cx.notify();

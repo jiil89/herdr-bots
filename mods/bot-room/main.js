@@ -4,7 +4,7 @@
 
 import { View, div, image, svg } from "gpui-kit";
 import { v_flex, h_flex, TextareaState, Textarea, ScrollHandle, TextView, InputState, Input } from "gpui-base";
-import { props, agents, terminals, run, theme, exec, home, checking, shared, closeOverlay, openOverlay, watchFolder, readTextFile } from "herdr";
+import { props, agents, terminals, run, theme, exec, home, checking, shared, closeOverlay, openOverlay, panes, spaces, window, watchFolder, readTextFile } from "herdr";
 
 // Windows does not read a script's #! line: start the runtime's Python scripts through python. It also lacks the macOS tools used below.
 const WIN = () => /^[A-Za-z]:/.test(home());
@@ -124,11 +124,23 @@ export default class BotRoom extends View {
     cx.timer.every(2000, (cx) => cx.spawn(async (cx) => {
       for (const bot of [...this.pendingRestart]) if (botStatus(bot, this.room) !== "working") await this.applyModel(bot, cx);
       const working = this.meta.members.some((b) => botStatus(b, this.room) === "working");
-      // Folder changes already reload; read here only while a member works or every 30 s.
-      const due = working || Date.now() - (this.loadedAt ?? 0) > 30_000;
+      // Folder changes already reload; read here only while a member works or every 30 s. Out of sight (another tab, a window
+      // put away) every 10 s while one works, with no redraw for the elapsed time.
+      const age = Date.now() - (this.loadedAt ?? 0), away = this.away();
+      const due = away ? age > (working ? 10_000 : 30_000) : working || age > 30_000;
       const changed = this.loadingNow || !due ? false : await this.load();
-      if (changed || working) cx.notify();
+      if (changed || (working && !away)) cx.notify();
     }));
+  }
+
+  // Timers keep running while the room is out of sight. A room tab holds only this pane, so a room pane in the shown tab of
+  // the shown space counts for every room; a room window, or no pane found, counts as in sight.
+  away() {
+    if (window()?.visible === false) return true;
+    if (props()?.overlay) return false;
+    const rooms = panes().filter((p) => p.mod === "bot-room");
+    const shown = new Set(spaces().filter((s) => s.active).flatMap((s) => s.tabs.filter((t) => t.active).map((t) => t.id)));
+    return rooms.length > 0 && !rooms.some((p) => shown.has(p.tab));
   }
 
   async load() {

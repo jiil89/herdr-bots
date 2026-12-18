@@ -3,7 +3,8 @@
 
 import { View, div, image, svg } from "gpui-kit";
 import { v_flex, h_flex, TextareaState, Textarea, ScrollHandle, TextView } from "gpui-base";
-import { props, agents, terminals, run, theme, exec, hc, home, checking, shared, setShared, closeOverlay, openOverlay, panes, watchFolder, readTextFile, appHome, settings } from "herdr";
+import { props, agents, terminals, run, theme, exec, hc, home, checking, shared, setShared, closeOverlay, openOverlay, panes, spaces, window, watchFolder, readTextFile, appHome, settings } from "herdr";
+import * as fs from "fs/promises";
 
 const BIN = (h) => `${h}/.herdr-bots/bin/herdr-bot`;
 const BOTSDB = (h) => `${h}/.herdr-bots/bin/botsdb`;
@@ -32,6 +33,20 @@ async function viaBotsd(script, args) {
 }
 const runBot = async (script, args, opts) => (await viaBotsd(script, args))
   ?? (WIN() ? exec("python", ["-I", "-X", "utf8", script, ...args], opts) : exec(script, args, opts));
+// The bot-chat panes, and those on screen: in the shown tab of the shown space, not behind another pane's zoom. Timers keep
+// running while a chat is out of sight, so they ask (Chat.shown). Looked up at most every 400 ms for all chats, since panes()
+// and spaces() copy every pane and tab.
+let screenAt = 0, screen = { all: [], on: [] };
+function chatsOnScreen() {
+  const now = Date.now();
+  if (now - screenAt < 400) return screen;
+  screenAt = now;
+  const tabs = new Map(spaces().filter((s) => s.active).flatMap((s) => s.tabs.filter((t) => t.active).map((t) => [t.id, t])));
+  const all = panes().filter((p) => p.mod === "bot-chat");
+  return (screen = { all, on: all.filter((p) => tabs.has(p.tab) && (!tabs.get(p.tab).zoomed || p.zoomed)) });
+}
+// A file's modification time and size, null when it cannot be read.
+const statKey = (path) => fs.stat(path).then((s) => `${s.mtimeMs}:${s.size}`, () => null);
 const LAMB = "mods/bots/lamb.png";
 const COLUMN = 760;
 // UI text follows the system language (the Bots mod puts it in shared("bots.lang")): Korean when Korean comes first, English otherwise.
@@ -315,7 +330,9 @@ export default class BotChat extends View {
     // end down, so the chat opened in the middle. Hold the end, which also follows a reply as it grows, until the owner
     // scrolls away from it; hold it again once they are back at it.
     this.stick = false;
+    this.wasShown = true;
     cx.timer.every(200, (cx) => {
+      if (!this.shown()) return;
       const s = this.scroll, atEnd = s.offset().y + s.viewport_size().height >= s.content_size().height - 1;
       if (!this.stick) this.stick = atEnd;
       else if (!atEnd) { this.scrollTo = "end"; cx.notify(); }
@@ -328,7 +345,7 @@ export default class BotChat extends View {
     cx.timer.every(400, (cx) => {
       if (this.status() !== "working") { this.workSince = Date.now(); return; }
       this.pulse = (this.pulse + 1) % 3;
-      cx.notify();
+      if (this.shown()) cx.notify();
     });
     // While the bot needs you, read its screen for a question picker (one hc read every 1.5 s, only then).
     this.ask = null;
@@ -338,7 +355,7 @@ export default class BotChat extends View {
         if (this.ask) { this.ask = null; cx.notify(); }
         return;
       }
-      if (this.reading) return;
+      if (this.reading || !this.shown()) return;
       this.reading = true;
       cx.spawn(async (cx) => {
         try {
@@ -374,9 +391,15 @@ export default class BotChat extends View {
     this.acted = new Set();
     if (checking()) return;
     cx.timer.every(200, (cx) => {
-      const cmd = shared(`bots.chatcmd.${this.key}`);
-      if (cmd?.at > this.lastCmd) { this.lastCmd = cmd.at; this.headCommand(cmd.cmd, cx); }
-      this.publishHead();
+      const on = this.shown();
+      if (on) {
+        const cmd = shared(`bots.chatcmd.${this.key}`);
+        if (cmd?.at > this.lastCmd) { this.lastCmd = cmd.at; this.headCommand(cmd.cmd, cx); }
+        this.publishHead();
+      }
+      // Back in sight (its tab or the window shown again): read now what the slow look out of sight left.
+      if (on && !this.wasShown) cx.spawn(async (cx) => { readUpnext(cx); await this.refresh(cx, true); });
+      this.wasShown = on;
     });
     cx.spawn(async (cx) => { this.starters = startersOf(await readTextFile(`${home()}/.herdr-bots/${this.bot}/SOUL.md`).catch(() => null)); cx.notify(); });
     // Look around suggestions (upnext.json in the bot folder, written by herdr-bot look): a small file, reread every 3 s.
@@ -388,25 +411,32 @@ export default class BotChat extends View {
       cx.notify();
     };
     cx.spawn(async (cx) => readUpnext(cx));
-    cx.timer.every(3000, (cx) => cx.spawn(async (cx) => readUpnext(cx)));
+    cx.timer.every(3000, (cx) => this.shown() && cx.spawn(async (cx) => readUpnext(cx)));
     // Read as soon as the session folder changes. Before the first chat (no folder yet) or if watching stops, the 2 s check below covers it.
     cx.spawn(async (cx) => {
       await this.load();
       this.scrollTo = "end";
       await this.facts();
       cx.notify();
+      this.watching = true;
       for (;;) {
         const changed = await watchFolder(this.dir).catch(() => null);
-        if (changed === null) return;
-        await this.refresh(cx, false);
+        if (changed === null) { this.watching = false; return; }
+        // Out of sight, the change waits for the slow look below (or for the chat to be shown).
+        if (this.shown()) await this.refresh(cx, false); else this.dirty = true;
       }
     });
     // Fallback check, and refresh of the elapsed time and status line while working.
     cx.timer.every(2000, (cx) => cx.spawn(async (cx) => {
       this.rezoom();
       const status = this.status();
-      // Transcript changes already refresh; poll only while the bot or an agent it started works, or every 30 s.
-      if (status === "working" || status === "blocked" || this.runningAgents().length || Date.now() - (this.loadedAt ?? 0) > 30_000) await this.refresh(cx, true);
+      const busy = status === "working" || status === "blocked" || this.runningAgents().length > 0;
+      // Transcript changes already refresh; poll only while the bot or an agent it started works, or every 30 s. Out of sight
+      // only every 10 s, and only for a bot at work or a change the watcher saw.
+      if (this.shown() ? busy || Date.now() - (this.loadedAt ?? 0) > 30_000 : (busy || this.dirty) && Date.now() - (this.lookedAt ?? 0) > 10_000) {
+        this.lookedAt = Date.now();
+        await this.refresh(cx, true, await this.unchanged());
+      }
       if (this.pendingRestart && this.status() !== "working") await this.applyModel(cx);
     }));
     cx.spawn(async (cx) => { await this.loadConfig(); cx.notify(); });
@@ -416,13 +446,31 @@ export default class BotChat extends View {
     });
   }
 
-  async refresh(cx, withFacts) {
+  // True when the transcript file is as it was at the last read, so a look can skip botsagent: only while the watcher runs
+  // (it sees a newer session's file, which this file's stat cannot), no agent of the bot runs (their files are apart), and
+  // for 30 s at most.
+  async unchanged() {
+    if (!this.watching || this.dirty || this.clearedAt || !this.fileKey || this.runningAgents().length || Date.now() - (this.loadedAt ?? 0) > 30_000) return false;
+    return (await statKey(this.file)) === this.fileKey;
+  }
+
+  // Whether this chat can be seen. Another tab, a zoomed sibling or a window put away cannot, and its timers slow down.
+  // A chat with no pane of its own in the list (a chat window, a pane still being made) counts as shown.
+  shown() {
+    if (window()?.visible === false) return false;
+    const { all, on } = chatsOnScreen();
+    const mine = (p) => (this.home ? p.tab === `tb-${this.term}` : !p.tab.startsWith("tb-bot-") && [this.bot, this.title()].includes(p.name));
+    return !all.some(mine) || on.some(mine);
+  }
+
+  async refresh(cx, withFacts, skipLoad = false) {
     if (this.loading) { this.reloadAgain = true; return; }
     this.loading = true;
     try {
       do {
         this.reloadAgain = false;
-        const changed = await this.load();
+        const changed = !skipLoad && await this.load();
+        skipLoad = false;   // a change seen meanwhile (reloadAgain) is read in full
         const status = this.status();
         const active = status === "working" || status === "blocked";
         if (active && withFacts) await this.facts();
@@ -436,11 +484,18 @@ export default class BotChat extends View {
 
   async load() {
     this.loadedAt = Date.now();
+    this.dirty = false;
+    // Taken before the read: a write during it shows as a change at the next look.
+    const statBefore = this.file ? await statKey(this.file) : null;
     // The current conversation (no view) is the 1:1 session, room sessions excluded; botsagent picks it.
     const r = await runBot(BOTSAGENT(home()), ["transcript", this.bot, this.view ?? ""]);
     if (r.code !== 0) return false;
     const read = JSON.parse(r.stdout);
     this.dir = read.dir;
+    // The stamp is "path:mtime:size": the transcript's own file, for unchanged().
+    const file = /^(.*):[^:]+:\d+$/.exec(read.stamp ?? "")?.[1]?.split("#")[0] ?? null;
+    this.fileKey = file && file === this.file ? statBefore : null;
+    this.file = file;
     // The bot's agents write their own files, so they are compared apart from the transcript's stamp.
     const agents = this.view ? [] : read.agents ?? [];
     const agentsChanged = JSON.stringify(agents) !== JSON.stringify(this.agents);

@@ -108,12 +108,17 @@ export default class Spaces extends View {
     } catch { this.reconnecting = {}; }
     try { this.folded = new Set(JSON.parse(localStorage.getItem("machines.folded") ?? "[]")); } catch { this.folded = new Set(); }
     this.refreshMachines(cx);
-    cx.timer.every(15000, cx => this.refreshMachines(cx));
+    // Timers keep running while the window is hidden: nothing is looked at then (checkNew asks again once it is back).
+    cx.timer.every(15000, cx => window()?.visible === false || this.refreshMachines(cx));
     // Refresh only when the refs could have changed (see `due`).
     cx.timer.every(250, (cx) => this.checkNew(cx));
   }
 
   checkNew(cx) {
+    const hidden = window()?.visible === false;
+    if (!hidden && this.hidden) this.refreshMachines(cx);
+    this.hidden = hidden;
+    if (hidden) return;
     const now = Date.now();
     const sp = spaces();
     for (const s of sp) if (!this.shown.has(s.id)) this.born[s.id] ??= now;

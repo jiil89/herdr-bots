@@ -111,7 +111,7 @@ export default class Agents extends View {
     if (!Array.isArray(this.pendingPins)) this.pendingPins = [];
     if (!this.pendingPins.length) localStorage.removeItem("pins");
     this.migratingPins = new Set();
-    cx.timer.every(30000, (cx) => cx.notify());
+    cx.timer.every(30000, (cx) => window()?.visible === false || cx.notify());
   }
 
   // Stamps agents whose state changed. Done and idle count as one: looking at a
